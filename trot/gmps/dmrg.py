@@ -154,6 +154,13 @@ def neel_states(h1, nelec):
                     stack.append(j)
                 elif colour[j] == colour[i]:
                     return None
+    return _colour_states(colour, nelec)
+
+
+def _colour_states(colour, nelec):
+    """Site states of a 2-colouring (0 / 1 per site) filled as neel_states fills its colouring, or None."""
+    colour = np.asarray(colour)
+    n = len(colour)
     nup, ndn = (int(x) for x in nelec)
     for up_colour in (0, 1):
         up_sites, dn_sites = np.flatnonzero(colour == up_colour), np.flatnonzero(colour != up_colour)
@@ -168,6 +175,29 @@ def neel_states(h1, nelec):
     else:  # doublons: the extra up electrons join down ones and vice versa
         states[_spread_sites(n, [(dn_sites, nup - len(up_sites)), (up_sites, ndn - len(dn_sites))])] = 3
     return states
+
+
+def neel_like_states(h1, nelec):
+    """(name, site states) of a Neel-like product state (the walkers' start, run_mps_cpmc --walker-start neel), or
+    None.
+
+    A bipartite h1: the Neel state (neel_states). A frustrated one: the sites alternate along the site order (the MPS
+    order), filled (and doped) as neel_states fills its colouring. A product state overlaps an MPS trial only through
+    the bond sectors on its path, the (N_up, N_dn) of the sites left of each cut; alternating keeps S_z of every left
+    block at 0 or 1/2, sectors every trial keeps. (A ring stripe on the Hofstadter cylinders, one ring up and the next
+    down, had S_z = 5/2 at every other ring cut and overlap exactly 0 with the YC5 trials, 2026-11-17.) On the YC
+    cylinders (site x Ly + y) this is the checkerboard (x + y) % 2 for an odd Ly, the stripe y % 2 for an even one:
+    on YC5x40 196 of 590 bonds parallel, against at least 195 for any collinear state (each of the 390 triangles keeps
+    a parallel bond).
+    """
+    h1 = np.asarray(h1)
+    if h1.ndim == 3:  # per-spin h1: the bonds of either spin
+        h1 = np.abs(h1).sum(axis=0)
+    states = neel_states(h1, nelec)
+    if states is not None:
+        return "the Neel state", states
+    states = _colour_states(np.arange(len(h1)) % 2, nelec)
+    return None if states is None else ("the site-order alternation (frustrated h1)", states)
 
 
 def product_mps(hamiltonian, states):

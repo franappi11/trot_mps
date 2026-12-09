@@ -9,12 +9,13 @@ from jax import lax
 from .. import walkers as wk
 from ..core.ops import MeasOps, TrialOps
 from ..ham.hubbard import HamHubbard
-from .cpmc import init_prop_state
+from .cpmc import _importance, init_prop_state
 from .hubbard_cpmc_ops import (
     HubbardCpmcCtx,
     HubbardCpmcOps,
     _build_prop_ctx,
     make_hubbard_cpmc_ops,
+    sample_hs_field,
 )
 from .types import PropOps, PropState, QmcParamsBase
 
@@ -33,6 +34,21 @@ def cpmc_step(
     Requires only overlap for a single walker.
     Walkers are assumed to be unrestricted and stored as (w_up, w_dn), each (nw,n,ne).
     """
+    return cpmc_step_with_fields(state, params=params, trial_data=trial_data, meas_ops=meas_ops,
+                                 cpmc_ops=cpmc_ops, prop_ctx=prop_ctx)[0]
+
+
+def cpmc_step_with_fields(
+    state: PropState,
+    *,
+    params: QmcParamsBase,
+    trial_data: Any,
+    meas_ops: MeasOps,
+    cpmc_ops: HubbardCpmcOps,
+    prop_ctx: HubbardCpmcCtx,
+) -> tuple[PropState, jax.Array]:
+    """cpmc_step, and the HS field index (0 or 1) it chose at every site: (state, fields (nw, n_sites) int) for the
+    back-propagated estimators (trot.prop.cpmc_bp). The walk is the same arithmetic as cpmc_step's."""
     key, subkey = jax.random.split(state.rng_key)
     nw = wk.n_walkers(state.walkers)
     n_sites = cpmc_ops.n_sites()
@@ -53,18 +69,21 @@ def cpmc_step(
     overlaps = jnp.real(overlaps)
 
     # constrained-path weight update via real overlap ratio
-    ratio = jnp.real(overlaps / state.overlaps)
-    ratio = jnp.where(ratio < w_floor, 0.0, ratio)
+    ratio = _importance(overlaps / state.overlaps, w_floor)
     node_encounters_step = jnp.sum(ratio <= 0.0)
     weights = state.weights * ratio
     weights = jnp.where(weights > w_cap, 0.0, weights)
 
     # two body: scan over sites
-    hs = prop_ctx.hs_constant  # (2,2)
+    hs_all = prop_ctx.hs_constant
+    if hs_all.shape[-1] == 3:
+        raise NotImplementedError("the charge HS decomposition runs on trot.prop.cpmc and the MPS engine; this "
+                                  "reference step takes real overlaps (the spin decomposition)")
 
     def scanned_fun(carry, x):
         walkers, overlaps, weights, node_encounters = carry
         w_up, w_dn = walkers
+        hs = hs_all[x] if hs_all.ndim == 3 else hs_all
 
         # propose field 0 update at site x
         w0_up = w_up.at[:, x, :].mul(hs[0, 0])
@@ -73,8 +92,7 @@ def cpmc_step(
             (w0_up, w0_dn), trial_data
         )
         ov0 = jnp.real(ov0)
-        r0 = 0.5 * jnp.real(ov0 / overlaps)
-        r0 = jnp.where(r0 < w_floor, 0.0, r0)
+        r0 = _importance(ov0 / overlaps, w_floor)
         node_encounters += jnp.sum(r0 <= 0.0)
 
         # propose field 1 update at site x
@@ -84,16 +102,11 @@ def cpmc_step(
             (w1_up, w1_dn), trial_data
         )
         ov1 = jnp.real(ov1)
-        r1 = 0.5 * jnp.real(ov1 / overlaps)
-        r1 = jnp.where(r1 < w_floor, 0.0, r1)
+        r1 = _importance(ov1 / overlaps, w_floor)
         node_encounters += jnp.sum(r1 <= 0.0)
 
-        # normalize probabilities
-        norm = r0 + r1 + 1.0e-13
-        p0 = r0 / norm
-
-        rns = uniform_rns[:, x]
-        choose0 = rns < p0  # (nw,)
+        field, norm = sample_hs_field(r0, r1, uniform_rns[:, x])
+        choose0 = field == 0
 
         # update walkers
         c_up = jnp.where(choose0, hs[0, 0], hs[1, 0])
@@ -105,9 +118,9 @@ def cpmc_step(
         overlaps = jnp.where(choose0, ov0, ov1)
         weights = weights * norm
 
-        return ((w_up, w_dn), overlaps, weights, node_encounters), x
+        return ((w_up, w_dn), overlaps, weights, node_encounters), field
 
-    (walkers, overlaps, weights, node_encounters_step), _ = lax.scan(
+    (walkers, overlaps, weights, node_encounters_step), fields = lax.scan(
         scanned_fun,
         (walkers, overlaps, weights, node_encounters_step),
         jnp.arange(n_sites),
@@ -120,8 +133,7 @@ def cpmc_step(
     )
     overlaps_new = jnp.real(overlaps_new)
 
-    ratio = jnp.real(overlaps_new / overlaps)
-    ratio = jnp.where(ratio < w_floor, 0.0, ratio)
+    ratio = _importance(overlaps_new / overlaps, w_floor)
     node_encounters_step += jnp.sum(ratio <= 0.0)
     weights = weights * ratio
     weights = jnp.where(weights > w_cap, 0.0, weights)
@@ -143,7 +155,7 @@ def cpmc_step(
         pop_control_ene_shift=pop_shift_new,
         e_estimate=state.e_estimate,
         node_encounters=node_encounters_new,
-    )
+    ), fields.T
 
 
 def make_prop_ops(ham_data: HamHubbard, walker_kind: str) -> PropOps:

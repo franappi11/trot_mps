@@ -25,6 +25,16 @@ def test_n_walkers_array_and_tuple():
     assert wk.n_walkers((wu, wd)) == 10
 
 
+def test_resampling_never_revives_zero_weight_walkers():
+    weights = jnp.array([0., 2., 0., 2., 0.], dtype=jnp.float32)
+    at_boundary = wk._sr_indices(weights, 0., 4)
+    assert at_boundary.tolist() == [1, 1, 3, 3]
+    near_end = jnp.nextafter(jnp.float32(1), jnp.float32(0))
+    idx = wk._sr_indices(weights, near_end, 4)
+    assert bool(jnp.all((idx == 1) | (idx == 3)))
+    assert wk._sr_indices(jnp.zeros_like(weights), 0., 4).tolist() == [0, 0, 0, 0]
+
+
 @pytest.mark.parametrize("n_chunks", [1, 3, 4])
 def test_apply_chunked_matches_vmap_array(n_chunks: int):
     key = jax.random.PRNGKey(1)

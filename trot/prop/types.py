@@ -52,6 +52,10 @@ class QmcParams(QmcParamsBase):
     shift_ema: float = 0.1
     n_eql_blocks: int = 20
     error_method: Literal["gamma", "blocking"] = "gamma"
+    # CPMC's discrete HS decomposition of the Hubbard U (trot.prop.hubbard_cpmc_ops._build_hs_constant): "spin" (real
+    # fields coupled to n_up - n_dn, trot's default) or "charge" (complex fields coupled to n - 1: every walker stays
+    # an SU(2) eigenstate; needs complex walkers, the phaseless rule). trot.prop.cpmc and trot.prop.mps_cpmc.
+    hs_channel: Literal["spin", "charge"] = "spin"
     # Frozen CISD/UCISD and PT component pair samplers use local Cholesky
     # strata on model or combined data/model meshes. False retains global sampling.
     local_cholesky_sampling: bool = field(default=True, kw_only=True)
@@ -66,11 +70,12 @@ _MPS_CHOICES = {
     "orbital_plan": ("rank_exact", "adaptive", "maximal"),
     "plan_reference": ("natural", "rhf"),
     "walker_start": ("natural", "rhf"),
-    "energy_kernel": ("blocked", "dense", "mpo"),
+    "energy_kernel": ("blocked", "dense", "mpo", "two_point"),
     "walker_qr": ("auto", "cholesky", "native"),
     "dmrg_init": ("auto", "neel", "random"),
     "walker_conversion": ("sector", "dense"),
     "dense_move": ("gram", "cans"),
+    "hs_channel": ("spin", "charge"),
 }
 
 
@@ -97,7 +102,9 @@ class QmcParamsMps(QmcParams):
     energy_kernel: "blocked" (charge-labelled H|trial>, blocked contraction), "dense"
       (d=4 walker MPS against a densely compressed H|trial>; for validation) or "mpo" (no stored H|trial>: the MPO is
       applied on the fly with dense walker legs at the bond measure_channel_chi, default walker_channel_chi; the memory
-      is the trial plus a few MB instead of H|trial>'s ~19 GB at the doped 6x6's chi_T 512; no szsz).
+      is the trial plus a few MB instead of H|trial>'s ~19 GB at the doped 6x6's chi_T 512; no szsz) or "two_point"
+      (no H|trial> either, on sector plans and for complex runs: <T|H|W>/<T|W> = sum h_s[i,j] G_s[i,j] + sum u_i D_i
+      from the mixed one-body G within the hopping range and the double occupancy, trot.gmps.engine.sector_sweep).
     walker_qr: walker orthonormalisation, "cholesky" (CholeskyQR2 with a Householder fallback, for
       accelerators), "native" (trot's Householder _qr) or "auto" (cholesky on accelerators, native on CPU).
     sector_buckets: increasing size bounds that split each factorisation's charge sectors into classes padded to
@@ -132,7 +139,7 @@ class QmcParamsMps(QmcParams):
     walker_cutoff: float = 0.0
     plan_reference: Literal["natural", "rhf"] = "natural"
     walker_start: Literal["natural", "rhf"] = "natural"
-    energy_kernel: Literal["blocked", "dense", "mpo"] = "blocked"
+    energy_kernel: Literal["blocked", "dense", "mpo", "two_point"] = "blocked"
     walker_qr: Literal["auto", "cholesky", "native"] = "auto"
     sector_buckets: tuple[int, ...] = (8, 16)
     measure_channel_chi: int | None = None

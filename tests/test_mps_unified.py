@@ -215,6 +215,130 @@ def test_neel_states_on_bipartite_lattices_and_the_fallback():
         trials.resolve_trial_init("neal", hopping_matrix(6, 1.0), (3, 3))
 
 
+def test_neel_like_states_on_a_triangular_cylinder():
+    """neel_like_states (run_mps_cpmc --walker-start neel): the Neel state where h1 is bipartite; on the frustrated
+    triangular YC cylinder (site x Ly + y) the sites alternate along the site order, so S_z of every left block (the
+    MPS bond sector the start goes through) is 0 or 1/2; on YC3x4 10 of 30 bonds parallel (each ring's closing bond,
+    two diagonal bonds per ring pair), on YC5x40 196 of 590; the same for a per-spin h1, doped as neel_states."""
+    from trot.gmps.dmrg import neel_like_states, neel_states
+    from trot.ham.flux_lattices import triangular_flux_cylinder
+
+    square = square_hopping_matrix(2, 4, 1.0)
+    name, states = neel_like_states(square, (4, 4))
+    assert name == "the Neel state"
+    np.testing.assert_array_equal(states, neel_states(square, (4, 4)))
+    tri = triangular_flux_cylinder(4, 3)  # YC3 x 4, 12 sites, complex
+    assert neel_states(tri, (6, 6)) is None
+    name, states = neel_like_states(tri, (6, 6))
+    assert name == "the site-order alternation (frustrated h1)"
+    np.testing.assert_array_equal(states, [1, 2] * 6)
+    sz = np.cumsum(np.where(states == 1, 1, -1))
+    assert set(sz.tolist()) <= {0, 1}  # 2 S_z of every left block
+    i, j = np.nonzero(np.triu(np.abs(tri) > 0, k=1))
+    assert (int(np.sum(states[i] == states[j])), len(i)) == (10, 30)
+    big = triangular_flux_cylinder(40, 5)  # the production YC5x40
+    states5 = neel_like_states(big, (100, 100))[1]
+    i, j = np.nonzero(np.triu(np.abs(big) > 0, k=1))
+    assert (int(np.sum(states5[i] == states5[j])), len(i)) == (196, 590)
+    per_spin = triangular_flux_cylinder(4, 3, phi_up=0.3, phi_dn=-0.3)  # (2, L, L)
+    np.testing.assert_array_equal(neel_like_states(per_spin, (6, 6))[1], states)
+    doped = neel_like_states(tri, (5, 5))[1]
+    assert (np.sum(doped == 1), np.sum(doped == 2), np.sum(doped == 0)) == (5, 5, 2)
+
+
+def test_check_start_refuses_a_start_without_overlap():
+    """run_mps_cpmc.check_start stops a run whose start has zero (or NaN) overlap with the trial or a NaN local energy
+    (the YC5 ring-stripe start, 7492119: every block NaN); tiny or negative (real runs) overlaps pass."""
+    from trot.gmps.run_mps_cpmc import check_start
+
+    check_start({"initial_overlap": 1e-60, "initial_e_estimate": -1.0})
+    check_start({"initial_overlap": -2e-5, "initial_e_estimate": -1.0})
+    check_start({})
+    for bad in ({"initial_overlap": 0.0, "initial_e_estimate": float("nan")},
+                {"initial_overlap": 1e-3, "initial_e_estimate": float("nan")},
+                {"initial_overlap": float("nan"), "initial_e_estimate": -1.0}):
+        with pytest.raises(SystemExit, match="nothing to propagate"):
+            check_start(bad)
+    # the probe report: where the start stops being finite
+    tensors = [np.ones((1, 4, 2)), np.ones((2, 4, 2)), np.full((2, 4, 1), np.nan)]
+    probe = dict(qa=np.eye(3)[:, :2], qb=np.eye(3)[:, :1], alpha=tensors, beta=tensors[:2],
+                 gauges=(1.0, 1.0), overlap=np.nan, energy=np.nan)
+    with pytest.raises(SystemExit, match="alpha tensors NOT finite from site 2") as stop:
+        check_start({"initial_overlap": float("nan"), "initial_e_estimate": float("nan")}, lambda: probe)
+    assert "beta tensors finite (2 sites)" in str(stop.value) and "qa finite" in str(stop.value)
+
+    def broken():
+        raise RuntimeError("no device")
+    with pytest.raises(SystemExit, match="the start's probe failed"):
+        check_start({"initial_overlap": 0.0, "initial_e_estimate": -1.0}, broken)
+
+
+def test_neel_start_dressing():
+    """run_mps_cpmc.neel_start: tau = 0 gives the alternation's occupations; tau > 0 the projector onto exp(-tau h1)
+    applied to each spin's occupied sites (a determinant's rdm1: Hermitian, idempotent, trace N), still Neel-like at
+    tau = 1/8 (occupied sites above 0.8, empty ones below 0.2), for a complex and a per-spin h1; neel_tau is 1 / mean U
+    unless given."""
+    from types import SimpleNamespace
+
+    from trot.gmps.run_mps_cpmc import neel_start, neel_tau
+    from trot.ham.flux_lattices import triangular_flux_cylinder
+
+    quiet = lambda *a, **k: None
+    tri = triangular_flux_cylinder(4, 3)
+    bare = neel_start(tri, (6, 6), 0.0, say=quiet)
+    np.testing.assert_array_equal(bare[0], np.diag([1.0, 0.0] * 6))
+    np.testing.assert_array_equal(bare[1], np.diag([0.0, 1.0] * 6))
+    for h1 in (tri, triangular_flux_cylinder(4, 3, phi_up=0.3, phi_dn=-0.3)):
+        dressed = neel_start(h1, (6, 6), 0.125, say=quiet)
+        for s, P in enumerate(dressed):
+            np.testing.assert_allclose(P, P.conj().T, atol=1e-14)
+            np.testing.assert_allclose(P @ P, P, atol=1e-12)
+            assert abs(np.trace(P) - 6) < 1e-12
+            occupation = np.real(np.diagonal(P))
+            assert np.all(occupation[s::2] > 0.8) and np.all(occupation[1 - s::2] < 0.2)
+            assert np.all(occupation[1 - s::2] > 1e-4)  # every empty site gains weight: no rank-deficient blocks
+    assert neel_tau(SimpleNamespace(neel_tau=None, U=8.0)) == 0.125
+    assert neel_tau(SimpleNamespace(neel_tau=None, U=np.array([3.0, 5.0]))) == 0.25
+    assert neel_tau(SimpleNamespace(neel_tau=0.0, U=8.0)) == 0.0
+
+
+def test_uhf_start_is_the_hubbard_uhf():
+    """run_mps_cpmc.uhf_start (--walker-start uhf): hubbard_eri_s8 is ao2mo.restore(8) of the dense on-site
+    integrals; the pyscf UHF it returns is converged (and stability-checked), a determinant's rdm1 per spin (Hermitian,
+    idempotent, trace N),
+    and its energy is the Hubbard Hartree-Fock energy sum_s Tr(h_s P_s) + sum_i U_i P_up,ii P_dn,ii, for a complex
+    frustrated h1 (YC3x4 at pi/2 flux), a per-spin one and per-site U; on the half-filled chain at U = 8 it is the
+    antiferromagnet (alternating moments above 0.4)."""
+    pytest.importorskip("pyscf")
+    from pyscf import ao2mo
+
+    from trot.gmps.run_mps_cpmc import hubbard_eri_s8, uhf_start
+    from trot.ham.flux_lattices import triangular_flux_cylinder
+
+    u = np.array([3.0, 5.0, 7.0, 2.0])
+    dense = np.zeros((4,) * 4)
+    dense[np.arange(4), np.arange(4), np.arange(4), np.arange(4)] = u
+    np.testing.assert_array_equal(hubbard_eri_s8(u), ao2mo.restore(8, dense, 4))
+    quiet = lambda *a, **k: None
+    for h1, uu in ((triangular_flux_cylinder(4, 3), 8.0),
+                   (triangular_flux_cylinder(4, 3, phi_up=0.3, phi_dn=-0.3), np.linspace(6.0, 10.0, 12))):
+        rdm1, record = uhf_start(h1, (6, 6), uu, say=quiet)
+        assert record["converged"] and record["stability_reruns"] <= 5 and record["stable"] in (True, False, None)
+        hs = (h1[0], h1[1]) if np.ndim(h1) == 3 else (h1, h1)
+        for P in rdm1:
+            np.testing.assert_allclose(P, P.conj().T, atol=1e-12)
+            np.testing.assert_allclose(P @ P, P, atol=1e-8)
+            assert abs(np.trace(P) - 6) < 1e-10
+        n_up, n_dn = (np.real(np.diagonal(P)) for P in rdm1)
+        energy = sum(np.real(np.trace(h @ P)) for h, P in zip(hs, rdm1)) + np.sum(np.broadcast_to(uu, (12,)) * n_up
+                                                                                 * n_dn)
+        assert abs(energy - record["energy"]) < 1e-8
+    rdm1, record = uhf_start(hopping_matrix(8, 1.0), (4, 4), 8.0, say=quiet)
+    moment = 0.5 * np.real(np.diagonal(rdm1[0]) - np.diagonal(rdm1[1]))
+    assert record["converged"] and np.all(np.abs(moment) > 0.4) and np.all(moment[:-1] * moment[1:] < 0)
+    assert record["stable"] is True  # a real UHF: pyscf's internal check is complete
+
+
 def test_trials_and_dmrg_import_without_pyblock3():
     """Cache names (and so loading a cached trial) need no pyblock3: trot.gmps.dmrg imports it only to run DMRG."""
     import subprocess

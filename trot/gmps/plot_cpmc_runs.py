@@ -23,6 +23,13 @@ Equilibration checks (the walkers' start, e.g. ex_6x6_doped_diag.py --walker-sta
     python plot_cpmc_runs.py run_a_walkers.npz run_b_walkers.npz --per-site --estimate --out energy.png
     python plot_cpmc_runs.py L100_U8/blocks.jsonl --estimate   # a directory holding the two .jsonl files also works
     python plot_cpmc_runs.py sq6x6_doped_diag/dmrg_chi256_w16_dense_m32* --window 10 --szsz --discard-scan
+
+--bias-table CSV (no figure): one row per finished run_mps_cpmc.py run: trial <T|H|T>, CPMC energy, the reference of
+--references (JSON {run tag or run directory: energy}), the fraction of the trial's gap removed, the start's overlap
+per site, node encounters per sampling block and the trial rdm1's natural-occupation stats (the IQH/CSL comparison):
+
+    python plot_cpmc_runs.py hofstadter_cpmc/yc3x40_U* hofstadter_cpmc/yc5x40_U*_v4_gs \\
+        --bias-table bias.csv --references hofstadter/results/references_iqh_csl.json
 """
 import argparse
 import json
@@ -71,8 +78,9 @@ def load_block_logs(path):
     keeps its last run, since each run numbers its blocks from 0."""
     blocks_path = path.with_name("blocks.jsonl") if path.name == "results.jsonl" else path
     results_path = blocks_path.with_name("results.jsonl")
-    if not results_path.exists():
-        raise SystemExit(f"{results_path} not found: it holds the runs' settings (n_steps, dt, n_equilibration, ...)")
+    if not results_path.exists():  # no run of this directory has finished yet: nothing to read (skipped, not fatal)
+        print(f"skipping {blocks_path.parent}: no {results_path.name} (no finished run; it holds the runs' settings)")
+        return []
     results = {}
     for line in results_path.read_text().splitlines():
         if line.strip():
@@ -102,9 +110,75 @@ def load_block_logs(path):
         config.update(trial_setup(r))
         runs.append(dict(energies=np.array([b["energy"] for b in rows]), weights=np.array([b["weight"] for b in rows]),
                          e_estimate=np.array([b["e_estimate"] for b in rows]),
+                         nodes=np.array([b.get("node_encounters", 0) for b in rows]),  # cumulative
                          tau=(np.array([b["block"] for b in rows]) + 1) * r["n_steps"] * r["dt"],
-                         config=config, finished=True, path=blocks_path))
+                         config=config, finished=True, path=blocks_path, record=r))
     return runs
+
+
+def occupation_stats(gamma, n, fractional=(0.1, 0.9)):
+    """trot.trial.mps.natural_occupation_stats (copied: this script runs without trot): how far one spin's rdm1 is
+    from a determinant's: natural occupations inside `fractional`, their entropy, the gap at the n-th."""
+    occupations = np.clip(np.linalg.eigvalsh(np.asarray(gamma))[::-1].real, 0.0, 1.0)
+    inner = occupations[(occupations > 0.0) & (occupations < 1.0)]
+    low, high = fractional
+    return dict(n_orbitals=int(len(occupations)),
+                fractional=int(np.sum((occupations >= low) & (occupations <= high))),
+                entropy=float(-np.sum(inner * np.log(inner) + (1.0 - inner) * np.log1p(-inner))),
+                gap=float(occupations[n - 1] - occupations[n]) if 0 < n < len(occupations) else 1.0)
+
+
+BIAS_COLUMNS = ("tag", "n_sites", "U", "trial_energy", "cpmc_energy", "cpmc_error", "reference", "gap_removed",
+                "start_overlap_per_site", "start_local_energy", "nodes_per_block", "occ_fractional", "occ_entropy",
+                "occ_gap")
+
+
+def bias_row(run, references):
+    """One --bias-table row of a finished run_mps_cpmc.py run (blocks.jsonl + results.jsonl): the trial's <T|H|T>,
+    the CPMC energy and error, the reference (by tag, else by the run directory's name, in references), the fraction
+    of the trial's gap to the reference that CPMC removes, the start's overlap per site ln|<T|D>| / N and local energy,
+    the node encounters per sampling block, and the trial rdm1's natural-occupation stats (spin up; from the record,
+    else from the trial file's rdm1)."""
+    r, cfg = run["record"], run["config"]
+    info = r.get("info") or {}
+    n_sites = r.get("n_sites") or cfg.get("L")
+    tag, folder = cfg["tag"], Path(run["path"]).parent.name
+    reference = references.get(tag, references.get(folder))
+    e_trial, e_cpmc = r.get("trial_energy"), r.get("cpmc_energy")
+    removed = (float("nan") if reference is None or e_trial is None or e_cpmc is None
+               else (e_trial - e_cpmc) / (e_trial - reference))
+    overlap = info.get("initial_overlap")
+    per_site = float(np.log(abs(overlap)) / n_sites) if overlap and n_sites else float("nan")
+    nodes, n_eql = run["nodes"], int(cfg["N_EQL"])
+    sampled = len(nodes) - n_eql
+    node_rate = float((nodes[-1] - nodes[n_eql - 1]) / sampled) if sampled > 0 and n_eql > 0 else float("nan")
+    occupations = (info.get("natural_occupations") or [None])[0]
+    trial_file = r.get("trial_file")
+    if occupations is None and trial_file and Path(trial_file).exists():
+        with np.load(trial_file) as z:  # lazy: only the rdm1
+            if "rdm1" in z.files:
+                occupations = occupation_stats(np.asarray(z["rdm1"])[0], int(r["n_up"]))
+    occupations = occupations or {}
+    return dict(tag=tag, n_sites=n_sites, U=cfg.get("U"), trial_energy=e_trial, cpmc_energy=e_cpmc,
+                cpmc_error=r.get("cpmc_error"), reference=reference, gap_removed=removed,
+                start_overlap_per_site=per_site,
+                start_local_energy=info.get("initial_local_energy", info.get("initial_e_estimate")),
+                nodes_per_block=node_rate, occ_fractional=occupations.get("fractional"),
+                occ_entropy=occupations.get("entropy"), occ_gap=occupations.get("gap"))
+
+
+def bias_table(runs, references, csv_path):
+    """--bias-table: one bias_row per finished run_mps_cpmc.py run, printed and written to csv_path."""
+    rows = [bias_row(run, references) for run in runs if "record" in run]
+    if not rows:
+        raise SystemExit("no finished run_mps_cpmc.py runs (blocks.jsonl with results.jsonl) among the paths")
+    fmt = lambda x: "" if x is None else (f"{x:.6g}" if isinstance(x, float) else str(x))
+    print(" | ".join(BIAS_COLUMNS))
+    for row in rows:
+        print(" | ".join(fmt(row[c]) for c in BIAS_COLUMNS))
+    Path(csv_path).write_text("\n".join([",".join(BIAS_COLUMNS)] + [",".join(fmt(row[c]) for c in BIAS_COLUMNS)
+                                                                    for row in rows]) + "\n")
+    print(f"wrote {csv_path}")
 
 
 def load_result(path):
@@ -306,9 +380,20 @@ def main():
                         help="print each run's means of E (and S(pi, pi)) against the leading blocks discarded")
     parser.add_argument("--scan-step", type=int, default=10, help="blocks between --discard-scan rows (default 10)")
     parser.add_argument("--min-keep", type=int, default=30, help="blocks the last --discard-scan row keeps (default 30)")
+    parser.add_argument("--bias-table", default=None, metavar="CSV",
+                        help="instead of the figure: one row per finished run_mps_cpmc.py run (trial and CPMC energies, "
+                             "the fraction of the trial's gap to --references removed, the start's overlap per site, "
+                             "nodes per block, the trial's natural-occupation stats), printed and written to CSV")
+    parser.add_argument("--references", default=None, metavar="JSON",
+                        help="--bias-table: a JSON file {run tag or run directory name: reference energy} (keys "
+                             "starting with _ are comments), e.g. hofstadter/results/references_iqh_csl.json")
     args = parser.parse_args()
 
     runs = find_runs(args.paths)
+    if args.bias_table:
+        references = json.loads(Path(args.references).read_text()) if args.references else {}
+        bias_table(runs, {k: float(v) for k, v in references.items() if not k.startswith("_")}, args.bias_table)
+        return
     if args.trial_chi:
         runs = [r for r in runs if r["config"].get("DMRG_CHI_T") in args.trial_chi]
     if not runs:

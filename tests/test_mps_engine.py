@@ -46,6 +46,7 @@ from trot.gmps import grouped_gemm
 from trot.gmps import trials
 from trot.gmps import utils as gmps_utils
 from trot.ham.hubbard import HamHubbard, hopping_matrix, square_hopping_matrix
+from trot.meas import mps as meas_mps
 from trot.meas.mps import build_mps_meas_ctx, fused_measurement, hubbard_mpo_from_h1, szsz_fns, trial_times_h
 from trot.prop.hubbard_cpmc_ops import _build_prop_ctx
 from trot.prop.types import PropState, QmcParams, QmcParamsMps
@@ -229,6 +230,34 @@ def _state(ca, cb, overlaps, weights=None, e0=-6.0, seed=0):
                      node_encounters=jnp.zeros((), jnp.int64))
 
 
+def test_hs_field_sampling_respects_forbidden_fields():
+    # Draws cover the top and bottom of [0, 1), as well as a binary split with non-unit normalization.
+    field, factor = engine.sample_hs_field(jnp.array([1., 0., 0., 2., 2.]), jnp.array([0., 1., 0., 6., 6.]),
+                                           jnp.array([np.nextafter(1., 0.), 0., 0.5, 0.24, 0.25]))
+    np.testing.assert_array_equal(field, [0, 1, 1, 0, 1])
+    np.testing.assert_array_equal(factor, [0.5, 0.5, 0., 4., 4.])
+
+
+def test_tolerance_check_compares_propagated_weights_phases_and_walkers():
+    from trot.gmps.bench_mps_cpmc import propagation_errors
+
+    orbitals = jnp.ones((2, 3, 1))
+    weights = jnp.array([1.25, 0.])
+    old = jnp.array([2e-14 + 1e-14j, 0j])
+    ref = _state(orbitals, orbitals, [1., 0.], weights)._replace(overlaps=old * (1.1 + 0.2j))
+    gauge = -2j
+    other = ref._replace(overlaps=gauge * ref.overlaps)
+    check = jax.jit(propagation_errors)
+    got = check(ref, other, old, gauge * old)
+    assert float(got["overlap_ratio"]) < 1e-14 and float(got["weight"]) == 0 and float(got["orbitals"]) == 0
+    assert not got["invalid_reference"] and not got["invalid_candidate"] and got["survival_mismatches"] == 0
+    other = other._replace(weights=jnp.array([2.5, 1.]), overlaps=-other.overlaps,
+                           walkers=(orbitals.at[0, 1, 0].set(0.5), orbitals))
+    got = check(ref, other, old, gauge * old)
+    assert got["survival_mismatches"] == 1 and float(got["weight"]) == 1
+    assert float(got["overlap_ratio"]) == pytest.approx(2.) and float(got["orbitals"]) == 0.5
+
+
 def _half_steps(kernels, params, n_chunks, n_half):
     """n_half half steps of make_half_step in one jitted scan, as trot.prop.mps_cpmc runs them."""
     half = engine.make_half_step(kernels, params, n_chunks)
@@ -307,11 +336,11 @@ def _reference_sweep(a, b, psi, hs, randoms, floor):
         ratios = np.where(ratios <= floor, 0.0, ratios)  # the floor, and the constraint
         nodes += int(np.sum(ratios <= 0.0))
         probabilities = 0.5 * ratios
-        norm = probabilities.sum() + 1.0e-13
-        field = 0 if randoms[site] < probabilities[0] / norm else 1
+        norm = probabilities.sum()
+        field = 0 if norm and randoms[site] < probabilities[0] / norm else 1
         a, b = a * factors[field][0], b * factors[field][1]
         overlap = proposed[field]
-        log_weight += np.log(norm)
+        log_weight += np.log(norm) if norm else -np.inf
         fields.append(field)
     return np.array(fields), overlap_in, overlap, np.exp(log_weight), nodes, floored
 
@@ -1344,9 +1373,9 @@ def test_dense_truncated_overlaps_equal_the_dense_contraction_of_the_converted_w
     assert np.max(np.abs(got / exact - 1.0)) > 1e-6  # the cap truncates these walkers
 
 
-@pytest.mark.parametrize("floor", [1e-8, 0.5])
+@pytest.mark.parametrize("floor, per_site", [(1e-8, False), (0.5, False), (0.5, True)])
 @pytest.mark.parametrize("trial_kind", ["sz", "number"])
-def test_dense_step_equals_the_sector_step_when_nothing_is_truncated(model, trial_kind, floor):
+def test_dense_step_equals_the_sector_step_when_nothing_is_truncated(model, trial_kind, floor, per_site):
     """step_batch of the dense kernels (conversion, right environments, overlap, the HS field sweep with the sampled
     fields, the weights and the node count) equals the sector engine's on the exact plan for the same randoms, with and
     without the sweep; the high floor makes the constraint remove proposals."""
@@ -1354,6 +1383,10 @@ def test_dense_step_equals_the_sector_step_when_nothing_is_truncated(model, tria
     randoms = np.random.default_rng(2).random((len(ca), L))
     sector, sector_data = _sweep_engine(model, "exact", trial_kind)
     _, dense, dense_data = _dense_kernels(model, 64, trial_kind)
+    if per_site:
+        ham = HamHubbard(h1=jnp.asarray(model.h1), u=jnp.linspace(0.0, U, L))
+        hs = _build_prop_ctx(ham, DT).hs_constant
+        sector_data, dense_data = sector_data._replace(hs=hs), dense_data._replace(hs=hs)
     for sweep in (True, False):
         want = jax.jit(lambda a, b, r, d: sector.step_batch(a, b, r, sweep, d, floor))(ca, cb, randoms, sector_data)
         got = jax.jit(lambda a, b, r, d: dense.step_batch(a, b, r, sweep, d, floor))(ca, cb, randoms, dense_data)
@@ -1365,7 +1398,8 @@ def test_dense_sector_trial_blocks_equal_the_full_trial_matrices(model, trial_ki
     """The trial applied block by block between its particle-number sectors (each bond's reached states sorted by N,
     unreached ones dropped) gives the overlaps and the step (right environments, field sweep) of the full trial
     matrices, for (N_up, N_dn) labels, particle-number labels and a determinant trial; the layout's sectors hold one
-    N each, and its multiply-adds are fewer."""
+    key each (N, or with pair keys, the default for (N_up, N_dn) labels, N_up stride + N_dn), and its multiply-adds
+    are fewer."""
     ca, cb = _batch(model)
     randoms = np.random.default_rng(2).random((len(ca), L))
     results = []
@@ -1377,8 +1411,10 @@ def test_dense_sector_trial_blocks_equal_the_full_trial_matrices(model, trial_ki
     _assert_trees_close(results[0], results[1], rtol=1e-11)
     _, kernels, _ = _dense_kernels(model, CHI_TRUNC, trial_kind)
     layout, charges = kernels.overlap_plan.layout, model.trials[trial_kind].charges
+    assert (layout.stride > 1) == (trial_kind != "number" and dense_engine.DENSE_LABELS == "pair")
     for order, sectors, q in zip(layout.orders, layout.sectors, charges):
-        n = gmps_utils.label_array(q).sum(axis=1)[order]
+        q = gmps_utils.label_array(q)
+        n = (q.sum(axis=1) if layout.stride == 1 else q[:, 0] * layout.stride + q[:, 1])[order]
         assert [N for N, _, _ in sectors] == sorted({int(x) for x in n})
         assert all(np.all(n[start:stop] == N) for N, start, stop in sectors)
     stats = kernels.overlap_plan.stats
@@ -1683,8 +1719,9 @@ def test_szsz_gemm_moving_the_stack_in_groups_equals_all_at_once(model, group):
 
 def test_fused_measurement_equals_the_separate_kernels(model, monkeypatch):
     """fused_measurement (one conversion per walker for the energy and szsz) gives kernels.energies and szsz_fns' batch;
-    it is not offered without observables, for the MPO's site tensors (TROT_MPO_KERNEL=einsum), for szsz_contract
-    (TROT_SZSZ_KERNEL=einsum) or for a sector plan."""
+    it is not offered without observables, for the MPO's site tensors (TROT_MPO_KERNEL=einsum) or for szsz_contract
+    (TROT_SZSZ_KERNEL=einsum). A sector plan gets sector_fused_measurement (tests/test_mps_fused.py), and nothing with
+    TROT_FUSE_SECTOR=0."""
     _, ctx, _, _ = _signed_walker(model, "sector")
     data = ctx.data()
     ca, cb = _batch(model)
@@ -1697,6 +1734,8 @@ def test_fused_measurement_equals_the_separate_kernels(model, monkeypatch):
     tensors = data._replace(htrial=tuple(jnp.asarray(W) for W in _site_tensors(model)))
     assert fused_measurement(ctx, ("szsz",), tensors) is None
     sector = _ctx(model, "exact", "sz")
+    assert fused_measurement(sector, ("szsz",), sector.data()) is not None
+    monkeypatch.setattr(meas_mps, "FUSE_SECTOR", False)
     assert fused_measurement(sector, ("szsz",), sector.data()) is None
     monkeypatch.setattr(dense_engine, "SZSZ_KERNEL", "einsum")
     assert fused_measurement(ctx, ("szsz",), data) is None
@@ -1728,7 +1767,7 @@ def _require_cublas_on_gpu():
         pytest.skip(f"needs the cuBLAS library {grouped_gemm.CUBLAS_LIB} (sbatch trot/gmps/cublas_ext/build.sh)")
 
 
-@pytest.mark.parametrize("mode", ["fused", "blocked", "cublas"])
+@pytest.mark.parametrize("mode", ["fused", "blocked", "cublas", "blocked-kron", "cublas-kron"])
 @pytest.mark.parametrize("trial_kind", ["number", "sd"])
 def test_fused_site_steps_equal_the_dense_ones(model, monkeypatch, trial_kind, mode):
     """grouped_gemm.fused_trial_apply inside the site steps (TROT_TRIAL_GEMM=fused: the MPO gather or szsz's weights,
@@ -1737,7 +1776,11 @@ def test_fused_site_steps_equal_the_dense_ones(model, monkeypatch, trial_kind, m
     products from sector_products and the rest from products_fused_apply) gives the dense steps' outputs at every site
     of a truncated converted walker: _forward_mpo_gather on the MPO environments, _left_transfer on two-member stacks
     of the overlap's left environments and _right_transfer on two-member stacks of szsz's right environments, with the
-    weights 1, S^z, (S^z)^2."""
+    weights 1, S^z, (S^z)^2. A -kron mode: the same with the left walker contractions in one pass
+    (TROT_CONTRACT=kron, contract_left_kron)."""
+    mode, _, contract = mode.partition("-")
+    if contract:
+        monkeypatch.setattr(grouped_gemm, "CONTRACT", contract)  # read when traced
     if mode == "cublas":
         _require_cublas_on_gpu()
         monkeypatch.setattr(dense_engine, "TRIAL_GEMM", "cublas")  # the fused kernel's GEMM, chosen when traced
@@ -1747,19 +1790,21 @@ def test_fused_site_steps_equal_the_dense_ones(model, monkeypatch, trial_kind, m
     data, layout = ctx.data(), ctx.kernels.overlap_plan.layout
     ca, cb = _batch(model, mix=False)
     convert = dense_engine.dense_converter(plan, labelled=True)
-    alpha, beta, signs, _, (qa, qb) = convert(qr_with_det(jnp.asarray(ca[1]))[0], qr_with_det(jnp.asarray(cb[1]))[0])
+    alpha, beta, signs, _, labels = convert(qr_with_det(jnp.asarray(ca[1]))[0], qr_with_det(jnp.asarray(cb[1]))[0])
+    qa, qb = dense_engine.keyed_labels(labels, layout)  # the kernels' keys: pair keys for an (N_up, N_dn) trial
     dressed = [dense_engine._dressed(B, s) for B, s in zip(beta, signs)]
     forward = grouped_gemm.layout_specs(layout, "forward", fused=True)
     backward = grouped_gemm.layout_specs(layout, "backward", fused=True)
-    offsets = grouped_gemm.mpo_channel_offsets(data.htrial)
+    offsets = grouped_gemm.mpo_channel_offsets(data.htrial, layout.stride)
     weights, n = jnp.asarray(dense_engine.SZ_WEIGHTS), len(layout.sites)
+    bound = dense_engine.label_bound(layout, n)
 
     def close(got, want):
         want = np.asarray(want)
         np.testing.assert_allclose(np.asarray(got), want, rtol=1e-12, atol=1e-12 * np.abs(want).max(initial=0.0))
 
     def rows(first, second, spec, channels, next_rows):  # the site functions' grouped argument
-        return (first, second, spec, channels, 2 * n + 1) + (tuple(next_rows) if mode != "fused" else ())
+        return (first, second, spec, channels, bound) + (tuple(next_rows) if mode != "fused" else ())
 
     E_mpo, E_overlap = jnp.ones((1, 1, 1, 1)), jnp.ones((1, 1, 1))
     for i, site in enumerate(layout.sites):
@@ -1798,12 +1843,14 @@ def test_cublas_fused_apply_equals_the_fused_kernel(model, trial_kind):
     data, layout = ctx.data(), ctx.kernels.overlap_plan.layout
     ca, cb = _batch(model, mix=False)
     convert = dense_engine.dense_converter(plan, labelled=True)
-    alpha, beta, signs, _, (qa, qb) = convert(qr_with_det(jnp.asarray(ca[1]))[0], qr_with_det(jnp.asarray(cb[1]))[0])
+    alpha, beta, signs, _, labels = convert(qr_with_det(jnp.asarray(ca[1]))[0], qr_with_det(jnp.asarray(cb[1]))[0])
+    qa, qb = dense_engine.keyed_labels(labels, layout)  # the kernels' keys: pair keys for an (N_up, N_dn) trial
     dressed = [dense_engine._dressed(B, s) for B, s in zip(beta, signs)]
     forward = grouped_gemm.layout_specs(layout, "forward", fused=True)
     backward = grouped_gemm.layout_specs(layout, "backward", fused=True)
-    offsets = grouped_gemm.mpo_channel_offsets(data.htrial)
+    offsets = grouped_gemm.mpo_channel_offsets(data.htrial, layout.stride)
     weights, n = jnp.asarray(dense_engine.SZ_WEIGHTS), len(layout.sites)
+    bound = dense_engine.label_bound(layout, n)
     members = grouped_gemm.weight_terms(2, weights)
 
     def check(X, *args, **kwargs):
@@ -1816,16 +1863,16 @@ def test_cublas_fused_apply_equals_the_fused_kernel(model, trial_kind):
         T, G = data.trial[i], data.htrial[i]
         packed = grouped_gemm.pack_blocks(T[0])
         check(E_mpo, qa[i], qb[i], offsets[i], grouped_gemm.mpo_terms(G), signs[i], forward[i], packed,
-              n_groups=2 * n + 1, layout="left", offsets_out=grouped_gemm.channel_offsets(G, offsets[i]))
+              n_groups=bound, layout="left", offsets_out=grouped_gemm.channel_offsets(G, offsets[i], layout.stride))
         check(jnp.stack([E_overlap, 0.5 * E_overlap], axis=2), qa[i], qb[i], None, members, signs[i], forward[i],
-              packed, n_groups=2 * n + 1, layout="left")
+              packed, n_groups=bound, layout="left")
         E_mpo = dense_engine._forward_mpo_gather(E_mpo, T, alpha[i], beta[i], signs[i], G, site)
         E_overlap = dense_engine._forward(E_overlap, T, alpha[i], dressed[i], site).sum(axis=2)
     right = jnp.ones((1, 1, 1, 1))  # (b, a, member, t)
     for i in reversed(range(n)):
         site, T = layout.sites[i], data.trial[i]
         check(jnp.concatenate([right, 0.5 * right], axis=2), qb[i + 1], qa[i + 1], None, members, None, backward[i],
-              grouped_gemm.pack_blocks(T[1]), n_groups=2 * n + 1, layout="right")
+              grouped_gemm.pack_blocks(T[1]), n_groups=bound, layout="right")
         right = dense_engine._right_transfer(right, T, alpha[i], beta[i], signs[i], weights[:1], site)
 
 
@@ -1839,6 +1886,8 @@ def test_blocked_propagation_sites_equal_the_dense_ones(model, trial_kind):
     ca, cb = _batch(model, mix=False)
     alpha, beta, signs, _, labels = dense_engine.dense_converter(plan, labelled=True)(
         qr_with_det(jnp.asarray(ca[1]))[0], qr_with_det(jnp.asarray(cb[1]))[0])
+    labels = dense_engine.keyed_labels(labels, layout)  # the kernels' keys: pair keys for an (N_up, N_dn) trial
+    bound = dense_engine.label_bound(layout, n)
     dressed = [dense_engine._dressed(B, s) for B, s in zip(beta, signs)]
     forward = grouped_gemm.layout_specs(layout, "forward", fused=True)
     backward = grouped_gemm.layout_specs(layout, "backward", fused=True)
@@ -1853,7 +1902,7 @@ def test_blocked_propagation_sites_equal_the_dense_ones(model, trial_kind):
         want = dense_engine._forward(left, T, alpha[i], dressed[i], site)
         close(dense_engine._forward(left, T, alpha[i], dressed[i], site,
                                     (labels[0][i], labels[1][i], forward[i], labels[0][i + 1], labels[1][i + 1],
-                                     2 * n + 1)), want)
+                                     bound)), want)
         left = want.sum(axis=2)
     right = jnp.ones((1, 1, 1))
     for i in reversed(range(n)):
@@ -1861,7 +1910,7 @@ def test_blocked_propagation_sites_equal_the_dense_ones(model, trial_kind):
         want = dense_engine._backward(right, T, alpha[i], dressed[i], site)
         close(dense_engine._backward(right, T, alpha[i], dressed[i], site,
                                      (labels[0][i + 1], labels[1][i + 1], backward[i], labels[0][i], labels[1][i],
-                                      2 * n + 1)), want)
+                                      bound)), want)
         right = want.sum(axis=2)
 
 
@@ -1879,6 +1928,7 @@ def test_grouped_walker_first_right_environments_equal_the_dense_ones(model, tri
 
     def environments(qa, qb, grouped):
         alpha, beta, signs, _, labels = convert(qa, qb)
+        labels = dense_engine.keyed_labels(labels, layout)  # pair keys for an (N_up, N_dn) trial
         dressed = [dense_engine._dressed(B, s) for B, s in zip(beta, signs)]
         right = [jnp.ones((1, 1, 1))]
         for i in reversed(range(L)):
@@ -1894,7 +1944,8 @@ def test_grouped_walker_first_right_environments_equal_the_dense_ones(model, tri
                         jax.vmap(lambda a, b: environments(a, b, False))(qa, qb), rtol=1e-12)
 
 
-PROP_CASES = [("grouped", "walker"), ("grouped", "trial"), ("envs", "walker"), ("envs", "trial"), ("blocked", "walker")]
+PROP_CASES = [("grouped", "walker"), ("grouped", "trial"), ("envs", "walker"), ("envs", "trial"), ("blocked", "walker"),
+              ("cublas", "walker"), ("cublas", "trial")]
 
 
 @pytest.mark.parametrize("mode, right_envs", PROP_CASES, ids=[f"{m}-{r}" for m, r in PROP_CASES])
@@ -1905,7 +1956,10 @@ def test_grouped_propagation_gives_the_dense_steps(model, monkeypatch, trial_kin
     (the right environments only) and blocked (also the walker einsums on label blocks, the intermediates never
     zero-filled) give the dense step's walkers, overlaps before and after the fields, weight factors and nodes, with
     the HS sweep and without, against the dense step with the same TROT_RIGHT_ENVS; each flag on its own plan, so
-    nothing traced with the other is reused. Another value of the flag is refused."""
+    nothing traced with the other is reused. cublas: grouped with the products in cuBLAS (cublas_summed_apply,
+    cublas_grouped_apply; XLA's GEMMs off the GPU). Another value of the flag is refused."""
+    if mode == "cublas":
+        _require_cublas_on_gpu()
     monkeypatch.setattr(dense_engine, "RIGHT_ENVS", right_envs)
     ca, cb = _batch(model)
     randoms = jax.random.uniform(jax.random.PRNGKey(3), (len(ca), L))
@@ -1923,14 +1977,17 @@ def test_grouped_propagation_gives_the_dense_steps(model, monkeypatch, trial_kin
         other.step_batch(ca, cb, randoms, True, data, 1e-8)
 
 
-@pytest.mark.parametrize("mode", ["grouped", "fused", "blocked", "cublas"])
+@pytest.mark.parametrize("mode", ["grouped", "fused", "blocked", "cublas", "blocked-kron", "cublas-kron"])
 def test_grouped_trial_gemms_give_the_dense_measurement(model, monkeypatch, mode):
     """TROT_TRIAL_GEMM=grouped (the energy's and szsz's trial GEMMs on the rows that can be nonzero, grouped_gemm),
     fused (those GEMMs fused with what follows them), blocked (the walker GEMMs on label blocks too; the energy's
     environments not zero-filled but at the last site) and cublas (blocked with the trial GEMM's products by sector,
     sector_products) give the dense path's local energies, szsz and fused measurement; each flag on its own plan, so
     nothing traced with another is reused. The traced channel offsets equal mpo_channel_offsets', and another value of
-    the flag is refused."""
+    the flag is refused. A -kron mode: the left walker contractions in one pass (TROT_CONTRACT=kron)."""
+    mode, _, contract = mode.partition("-")
+    if contract:
+        monkeypatch.setattr(grouped_gemm, "CONTRACT", contract)
     if mode == "cublas":
         _require_cublas_on_gpu()
     _, ctx, _, _ = _signed_walker(model, "sector")
@@ -2082,12 +2139,15 @@ def test_grouped_trial_gemm_on_converted_walkers(model, trial_kind):
     data, layout = ctx.data(), ctx.kernels.overlap_plan.layout
     dense_engine.dense_converter(plan)  # builds the channel converters
     conv_a, conv_b = plan.caches["dense_channel_converters"]
-    offsets = grouped_gemm.mpo_channel_offsets(data.htrial)
+    offsets = grouped_gemm.mpo_channel_offsets(data.htrial, layout.stride)
     forward, backward = grouped_gemm.forward_specs(layout), grouped_gemm.backward_specs(layout)
     ca, cb = _batch(model, mix=False)
     alpha, qa, _ = conv_a.convert(qr_with_det(ca[1])[0])
     beta, qb, _ = conv_b.convert(qr_with_det(cb[1])[0])
-    signs = [dense_engine._parity_signs(q) for q in qb[:-1]]
+    signs = [dense_engine._parity_signs(q) for q in qb[:-1]]  # the beta labels themselves
+    # the rows' keys: n_a + n_b, or with pair keys (an (N_up, N_dn) trial) n_a stride + n_b, whose premise is stronger
+    # (an entry vanishes unless n_a = N_up(t) and n_b = N_dn(t))
+    qa, qb = dense_engine.keyed_labels((qa, qb), layout)
     dressed = [dense_engine._dressed(B, s) for B, s in zip(beta, signs)]
     E_overlap, E_mpo = jnp.ones((1, 1, 1)), jnp.ones((1, 1, 1, 1))
     for i, site in enumerate(layout.sites):

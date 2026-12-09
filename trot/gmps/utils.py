@@ -8,9 +8,17 @@ ranks. The two channels are then interleaved into the d=4 basis of a pyblock3
 DMRG trial, which densify turns into plain arrays. The batched engine (trot.gmps.engine)
 compiles the same algorithm for the device and checks itself against channel_mps.
 
-Conventions: real orbitals; local basis |0>, |up>, |dn>, |up dn> indexed
+Conventions: real or complex orbitals; local basis |0>, |up>, |dn>, |up dn> indexed
 n_up + 2*n_dn; fermion operators ordered site by site with up before down; bond
 charges counted from the left.
+
+Complex orbitals (Peierls phases, e.g. the pi/2-flux Hofstadter-Hubbard model, where no gauge makes h1 real) use
+complex Givens gates: a rotation of site rows p, p+1 is G = [[c, s], [-conj(s), conj(c)]] with
+c = conj(v_p) / r, s = conj(v_p+1) / r, which sends the mode vector v to (r, 0); on the MPS it acts as G^dagger in
+the one-particle sector (gate_pair). A real gate is the angle theta of c = cos(theta), s = sin(theta), as before:
+real orbitals take exactly the arithmetic of the real-only code. The correlation matrices are C C^dagger, the
+Gram matrices of the factorisations B B^dagger or B^dagger B, and the gauge det(rotated occupied rows) is complex.
+An MPS contraction <bra|ket> conjugates the bra (contract_bra); contract_real is the bilinear sum.
 
 High-level entry points, at the end of the file: channel_to_gmps, sd_to_gmps, densify.
 """
@@ -53,18 +61,55 @@ class SectorPlan(NamedTuple):
     column_map: np.ndarray
 
 
+def _is_complex(x) -> bool:
+    """True for complex NumPy or JAX arrays (also traced ones: only the dtype is read)."""
+    return bool(jnp.iscomplexobj(x))
+
+
+def _abs2(x):
+    """|x|^2 elementwise: x * x for real x (the real code's arithmetic, bit for bit), Re(x conj(x)) for complex."""
+    return (x * x.conj()).real if _is_complex(x) else x * x
+
+
+def givens(v_prev, v_next, xp=jnp):
+    """The gate that rotates the mode amplitudes (v_prev, v_next) of two adjacent sites to (r, 0).
+
+    Real amplitudes: the angle theta = arctan2(v_next, v_prev) (the real code's gate). Complex: the pair (c, s) of
+    G = [[c, s], [-conj(s), conj(c)]], c = conj(v_prev) / r, s = conj(v_next) / r (identity when r = 0).
+    Returns (gate, c, s); gate is what gate_pair and the circuits take."""
+    if not (_is_complex(v_prev) or _is_complex(v_next)):
+        theta = xp.arctan2(v_next, v_prev)
+        return theta, xp.cos(theta), xp.sin(theta)
+    r = xp.sqrt(_abs2(v_prev) + _abs2(v_next))
+    safe = xp.where(r > 0, r, 1.0)
+    c = xp.where(r > 0, xp.conj(v_prev) / safe, 1.0 + 0.0j)
+    s = xp.where(r > 0, xp.conj(v_next) / safe, 0.0j)
+    return (c, s), c, s
+
+
+def gate_cs(gate, xp=jnp):
+    """(c, s) of a gate: an angle (real gate) or a (c, s) pair (complex gate)."""
+    if isinstance(gate, tuple):
+        return gate
+    return xp.cos(gate), xp.sin(gate)
+
+
+def rotate_rows(top, bottom, c, s):
+    """The rows (p, p+1) after the gate (c, s): G = [[c, s], [-conj(s), conj(c)]] (real: [[c, s], [-s, c]])."""
+    return c * top + s * bottom, -s.conj() * top + c.conj() * bottom
+
+
 def _rotate_mode_to_front(orbitals, start, vector):
-    """Apply adjacent row rotations and return their (site, angle) description."""
+    """Apply adjacent row rotations and return their (site, gate) description."""
     gates = []
     v = vector.copy()
     for j in range(len(v) - 1, 0, -1):
-        theta = np.arctan2(v[j], v[j - 1])
-        c, s = np.cos(theta), np.sin(theta)
+        gate, c, s = givens(v[j - 1], v[j], np)
         v[j - 1], v[j] = c * v[j - 1] + s * v[j], 0.0
         p = start + j - 1
         left, right = orbitals[p].copy(), orbitals[p + 1].copy()
-        orbitals[p], orbitals[p + 1] = c * left + s * right, -s * left + c * right
-        gates.append((p, theta))
+        orbitals[p], orbitals[p + 1] = rotate_rows(left, right, c, s)
+        gates.append((p, gate))
     return gates
 
 
@@ -78,8 +123,9 @@ def make_orbital_plan(C: np.ndarray, mode="rank_exact", eps=1.0e-10) -> OrbitalP
     of the blocks and compute the occupied modes
     """
 
-    C = np.asarray(C, float)
-    np.testing.assert_allclose(C.T @ C, np.eye(C.shape[1]), atol=1e-10, rtol=0)
+    C = np.asarray(C)
+    C = C if np.iscomplexobj(C) else C.astype(float)
+    np.testing.assert_allclose(C.conj().T @ C, np.eye(C.shape[1]), atol=1e-10, rtol=0)
     U = C.copy()
     L, particles = C.shape
     holes = L - particles
@@ -98,7 +144,7 @@ def make_orbital_plan(C: np.ndarray, mode="rank_exact", eps=1.0e-10) -> OrbitalP
         raise ValueError("orbital_plan must be 'rank_exact', 'adaptive', or 'maximal'")
 
     for k in range(L - 1):
-        P = U @ U.T
+        P = U @ U.conj().T  # C C^dagger: v^dagger P v is the occupation of the mode v (real: U U^T)
         if mode == "rank_exact" and k >= n_isolated:
             B = 1
         elif mode == "rank_exact":
@@ -122,7 +168,7 @@ def make_orbital_plan(C: np.ndarray, mode="rank_exact", eps=1.0e-10) -> OrbitalP
         references.append(v.copy())
         _rotate_mode_to_front(U, k, v)
 
-    occ[-1] = int(round(float(U[-1] @ U[-1])))
+    occ[-1] = int(round(float(np.real(U[-1] @ U[-1].conj()))))
     if occ.sum() != particles:
         raise AssertionError("particle number lost while planning orbital rotations")
     exact = mode in ("rank_exact", "maximal")
@@ -130,7 +176,8 @@ def make_orbital_plan(C: np.ndarray, mode="rank_exact", eps=1.0e-10) -> OrbitalP
 
 
 def null_mode(block, xp=jnp):
-    """A unit vector v with v^T block = 0 for blocks (..., B, N) of rank < B: the left singular vector of the
+    """A unit vector v with v^dagger block = 0 (v^T block = 0 when real) for blocks (..., B, N) of rank < B: the left
+    singular vector of the
     smallest singular value, in null(block^T) whatever the shape. (The last vector of a complete QR is in null(block^T)
     only for B > N: Householder QR without pivoting can leave the rank deficiency of a B <= N block above its last
     row, e.g. when its leading columns are dependent, which the "maximal" plan's late blocks of a walker equal to the
@@ -150,33 +197,47 @@ def channel_angles(C, plan: OrbitalPlan, xp=jnp):
             continue
         block = xp.stack(rows[k:k + B])
         if plan.exact_for_all_walkers and not plan.occupation[k]:
-            # rank counting leaves the block rank-deficient: any vector of null(block.T) is the required empty mode
+            # rank counting leaves the block rank-deficient: any vector of null(block^dagger) is the empty mode
             v = null_mode(block, xp)
         else:
-            _, vectors = xp.linalg.eigh(block @ block.T)
+            _, vectors = xp.linalg.eigh(block @ block.conj().T)
             v = vectors[:, -1 if plan.occupation[k] else 0]
-        ref = xp.asarray(reference)
-        v = xp.where(v @ ref < 0, -v, v)  # unlike sign(dot), never zeroes v
+        v = align_mode(v, xp.asarray(reference), xp)
         v = [v[j] for j in range(B)]
         for j in range(B - 1, 0, -1):
-            theta = xp.arctan2(v[j], v[j - 1])
-            c, s = xp.cos(theta), xp.sin(theta)
+            gate, c, s = givens(v[j - 1], v[j], xp)
             v[j - 1] = c * v[j - 1] + s * v[j]
             p = k + j - 1
-            rows[p], rows[p + 1] = c * rows[p] + s * rows[p + 1], -s * rows[p] + c * rows[p + 1]
-            angles.append((p, theta))
+            rows[p], rows[p + 1] = rotate_rows(rows[p], rows[p + 1], c, s)
+            angles.append((p, gate))
     return angles, rows
 
 
+def align_mode(v, reference, xp=jnp):
+    """The mode vector v (..., B) with its sign (real) or phase (complex) fixed against the plan's reference:
+    -v where v . reference < 0 (unlike sign(dot), never zeroes v); for complex modes v times the phase that makes
+    reference^dagger v real and non-negative (unchanged where it is zero)."""
+    if not (_is_complex(v) or _is_complex(reference)):
+        if v.ndim == 1:  # one mode (channel_angles): the real code's v @ reference
+            return xp.where(v @ reference < 0, -v, v)
+        return xp.where(xp.sum(v * reference, axis=-1, keepdims=True) < 0, -v, v)
+    dot = xp.sum(xp.conj(reference) * v, axis=-1, keepdims=True)
+    size = xp.abs(dot)
+    phase = xp.where(size > 0, dot / xp.where(size > 0, size, 1.0), 1.0)
+    return v * xp.conj(phase)
+
+
 def gate_pair(A, B, theta, xp=jnp):
-    """Contract adjacent d=2 tensors and apply the number-conserving Givens gate."""
-    c, s = xp.cos(theta), xp.sin(theta)
+    """Contract adjacent d=2 tensors and apply the number-conserving Givens gate: theta is an angle (real gate) or
+    a (c, s) pair (complex gate, givens). The gate acts as G^dagger on the one-particle amplitudes (t10, t01):
+    t01' = c t01 + conj(s) t10, t10' = -s t01 + conj(c) t10 (real: the rotation by -theta)."""
+    c, s = gate_cs(theta, xp)
     t00 = A[:, 0, :] @ B[:, 0, :]
     t01 = A[:, 0, :] @ B[:, 1, :]
     t10 = A[:, 1, :] @ B[:, 0, :]
     t11 = A[:, 1, :] @ B[:, 1, :]
-    return xp.stack((xp.stack((t00, c*t01 + s*t10), axis=1),
-                     xp.stack((-s*t01 + c*t10, t11), axis=1)), axis=1)
+    return xp.stack((xp.stack((t00, c*t01 + xp.conj(s)*t10), axis=1),
+                     xp.stack((-s*t01 + xp.conj(c)*t10, t11), axis=1)), axis=1)
 
 
 def _key(labels):
@@ -280,7 +341,7 @@ def _vector_qr(block, xp=jnp):
     rows = block.shape[0]
     if rows == 1:
         return xp.ones((1, 1), block.dtype), block
-    norm = xp.sqrt(xp.sum(block * block))
+    norm = xp.sqrt(xp.sum(_abs2(block)))
     safe = xp.where(norm > 0, norm, 1.0)
     q = xp.where(norm > 0, block / safe, xp.eye(rows, 1, dtype=block.dtype))
     return q, norm.reshape(1, 1)
@@ -302,13 +363,13 @@ def _factor_block(block, rank, truncate, xp=jnp):
         q, r = xp.linalg.qr(block, mode="reduced")
         return q[:, :rank], r[:rank]
     if rows <= cols:
-        _, U = xp.linalg.eigh(block @ block.T)
+        _, U = xp.linalg.eigh(block @ block.conj().T)
         Uk = U[:, ::-1][:, :rank]
-        return Uk, Uk.T @ block
-    w, V = xp.linalg.eigh(block.T @ block)
+        return Uk, Uk.conj().T @ block
+    w, V = xp.linalg.eigh(block.conj().T @ block)
     Vk = V[:, ::-1][:, :rank]
     sk = xp.sqrt(xp.maximum(w[::-1][:rank], 0.0))
-    return (block @ Vk) / xp.where(sk > 0, sk, 1.0), sk[:, None] * Vk.T
+    return (block @ Vk) / xp.where(sk > 0, sk, 1.0), sk[:, None] * Vk.conj().T
 
 
 def split_pair(T, ql, qr, kept=None):
@@ -460,11 +521,17 @@ def plan_bonds(C, orbital_plan, chi_max=None, cutoff=0.0, counts=None, spectra=N
 
 
 def contract_real(left_mps, right_mps):
-    """Real MPS contraction.  Complex support would require conjugating the left MPS."""
+    """The bilinear MPS contraction sum left * right (no conjugation): <left|right> for real MPS, and for complex
+    ones when left already holds the bra's conjugate (the engine's trial blocks do). contract_bra conjugates."""
     env = jnp.ones((1, 1))
     for left, right in zip(left_mps, right_mps):
         env = jnp.einsum("ab,apr,bps->rs", env, left, right, optimize=True)
     return env.reshape(())
+
+
+def contract_bra(bra, ket):
+    """<bra|ket> = sum conj(bra) * ket for real or complex MPS."""
+    return contract_real([jnp.conj(A) if _is_complex(A) else A for A in bra], ket)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -545,11 +612,12 @@ def densify_with_charges(mps, L):
     """Convert a pyblock3 MPS to dense tensors and matching (N_alpha,N_beta) labels."""
 
     key = lambda q: (int(q.n), int(q.twos))
-    left, right = [], []
+    left, right, dtype = [], [], np.dtype(float)
     for site in range(L):
         lo, ro = {}, {}
-        for (ql, _, qr), shape, _ in flat_blocks(mps, site):
+        for (ql, _, qr), shape, data in flat_blocks(mps, site):
             lo[key(ql)], ro[key(qr)] = shape[0], shape[2]
+            dtype = np.result_type(dtype, data.dtype)  # complex for a complex MPS
         left.append(lo)
         right.append(ro)
     for site in range(L - 1):
@@ -570,7 +638,7 @@ def densify_with_charges(mps, L):
 
     dense = []
     for site in range(L):
-        A = np.zeros((offsets[site][1], 4, offsets[site + 1][1]))
+        A = np.zeros((offsets[site][1], 4, offsets[site + 1][1]), dtype)
         for (ql, qp, qr), shape, data in flat_blocks(mps, site):
             if shape[1] != 1:
                 raise AssertionError("expected one-dimensional physical charge blocks")
@@ -595,18 +663,17 @@ class Gmps(NamedTuple):
 
 
 def channel_to_gmps(C, chi=None, cutoff=0.0, mode="adaptive", eps=1.0e-10) -> Gmps:
-    """One spin channel, an L x N matrix of real orbitals (any full-rank columns),
+    """One spin channel, an L x N matrix of real or complex orbitals (any full-rank columns),
     as a d=2 charge-labelled MPS by Fishman-White.
 
     The gate circuit and the kept count of every charge block are planned on C
     itself, so chi (max bond) and cutoff (relative singular value) truncate gate by
     gate at the Schmidt values of C. Planning runs in NumPy, so this is not
     jit-able; to convert many walkers against one reference, freeze the plans and
-    call channel_mps directly.
+    call channel_mps directly. Complex orbitals give complex tensors and a complex prefactor.
     """
-    if np.iscomplexobj(C):
-        raise ValueError("the conversion is real-valued; complex orbitals are not supported")
-    C = np.asarray(C, float)
+    C = np.asarray(C)
+    C = C if np.iscomplexobj(C) else C.astype(float)
     L, N = C.shape
     if N == 0:  # vacuum: channel_mps has no occupied rows to take its gauge from
         empty = jnp.array([1.0, 0.0]).reshape(1, 2, 1)
@@ -617,7 +684,9 @@ def channel_to_gmps(C, chi=None, cutoff=0.0, mode="adaptive", eps=1.0e-10) -> Gm
     bonds = None if chi is None and not cutoff else plan_bonds(Q, plan, chi, cutoff)
     tensors, charges, gauge = channel_mps(jnp.asarray(Q), plan, bonds)
     discarded = 0.0 if bonds is None else bonds.reference_discarded_weight
-    return Gmps(tensors, tuple(charges), float(np.linalg.det(R) * gauge), discarded)
+    prefactor = np.linalg.det(R) * np.asarray(gauge)
+    prefactor = complex(prefactor) if np.iscomplexobj(prefactor) else float(prefactor)
+    return Gmps(tensors, tuple(charges), prefactor, discarded)
 
 
 def sd_to_gmps(Ca, Cb, chi=None, cutoff=0.0, mode="adaptive", eps=1.0e-10) -> Gmps:

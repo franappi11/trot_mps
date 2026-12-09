@@ -298,9 +298,11 @@ def no_sr(
 def _sr_indices(weights: jax.Array, zeta: jax.Array | float, n_walkers: int) -> jax.Array:
     cw = jnp.cumsum(jnp.abs(weights))
     tot = cw[-1]
-    z = tot * (jnp.arange(n_walkers) + zeta) / n_walkers
-    idx = jnp.searchsorted(cw, z, side="left")
-    return idx
+    z = ((jnp.arange(n_walkers) + zeta) / n_walkers) * tot
+    # The CDF intervals are half-open. Rounding can put the last tooth exactly at the total.
+    z = jnp.minimum(z, jnp.nextafter(tot, jnp.zeros_like(tot)))
+    idx = jnp.searchsorted(cw, z, side="right")
+    return jnp.where(tot == 0, 0, idx)
 
 
 def stochastic_reconfiguration(

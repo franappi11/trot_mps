@@ -69,6 +69,7 @@ def blocking_analysis_ratio(
     wt: np.ndarray | jax.Array,
     block_grid: Iterable[int] | None = None,
     *,
+    input_is_numerator: bool = False,
     min_blocks: int = 20,
     min_rise: float = 0.20,
     flat_tol: float = 0.03,
@@ -80,15 +81,20 @@ def blocking_analysis_ratio(
     plot_q: bool = False,
     exact: float | None = None,
 ) -> Dict[str, Any]:
-    """Blocking analysis for mu = sum(wt*ene)/sum(wt)"""
+    """Blocking for sum(wt*ene)/sum(wt), or sum(ene)/sum(wt) for raw block numerators."""
     ene = np.asarray(ene, float).ravel()
     wt = np.asarray(wt, float).ravel()
     n = ene.size
     assert wt.size == n
 
-    S = wt * ene
+    S = ene if input_is_numerator else wt * ene
     N = wt
     S_tot, N_tot = S.sum(), N.sum()
+    if input_is_numerator:
+        if not np.all(np.isfinite(S)) or not np.all(np.isfinite(N)):
+            raise ValueError("block numerators and denominators must be finite")
+        if abs(N_tot) <= 10 * np.finfo(float).eps * max(np.abs(N).sum(), np.finfo(float).tiny):
+            raise ValueError("sum(wt) is zero or numerically ill-conditioned")
     mu_full = S_tot / N_tot
 
     if block_grid is None:
@@ -111,8 +117,17 @@ def blocking_analysis_ratio(
         St, Nt = Sg.sum(), Ng.sum()
 
         denom_loo = Nt - Ng
-        safe = np.abs(denom_loo) > 1e-18
-        mu_loo = np.where(safe, (St - Sg) / denom_loo, St / Nt)
+        if input_is_numerator:
+            # Signed weights can cancel in a leave-one-group-out sample. Its jackknife is then undefined.
+            abs_groups = np.abs(N[:usable]).reshape(G, B).sum(axis=1)
+            tol = 10 * np.finfo(float).eps
+            abs_total = abs_groups.sum()
+            if abs(Nt) <= tol * abs_total or np.any(np.abs(denom_loo) <= tol * (abs_total - abs_groups)):
+                continue
+            mu_loo = (St - Sg) / denom_loo
+        else:
+            safe = np.abs(denom_loo) > 1e-18
+            mu_loo = np.where(safe, (St - Sg) / denom_loo, St / Nt)
 
         mu_bar = mu_loo.mean()
         var = (G - 1) / G * np.sum((mu_loo - mu_bar) ** 2)
@@ -461,6 +476,7 @@ def gamma_analysis_ratio(
     ene: np.ndarray | jax.Array,
     wt: np.ndarray | jax.Array,
     *,
+    input_is_numerator: bool = False,
     s_tau: float = 1.5,
     max_lag: int | None = None,
     min_effective_samples: float = 20.0,
@@ -489,6 +505,9 @@ def gamma_analysis_ratio(
     summation window is selected by the automatic procedure of U. Wolff,
     Comput. Phys. Commun. 156, 143 (2004), with the paper's default
     ``s_tau=1.5``.  The search is capped at half of the trajectory.
+
+    With raw block numerators S_t as the first argument, input_is_numerator=True
+    uses (S_t - mu w_t) / mean(w) for the influence series, including at w_t = 0.
 
     The standard AFQMC driver evaluates this method alongside blocking and
     uses it as the primary error estimate by default.
@@ -527,9 +546,13 @@ def gamma_analysis_ratio(
     if abs(weight_sum) <= 10.0 * np.finfo(float).eps * denominator_scale:
         raise ValueError("sum(wt) is zero or numerically ill-conditioned")
 
-    mu = float(np.dot(wt_np, ene_np) / weight_sum)
     mean_weight = weight_sum / n
-    influence = wt_np * (ene_np - mu) / mean_weight
+    if input_is_numerator:
+        mu = float(ene_np.sum() / weight_sum)
+        influence = (ene_np - wt_np * mu) / mean_weight
+    else:
+        mu = float(np.dot(wt_np, ene_np) / weight_sum)
+        influence = wt_np * (ene_np - mu) / mean_weight
     autocovariance = _autocovariance_fft(influence, search_limit)
     variance_naive = float(autocovariance[0])
     denominator_fraction = abs(weight_sum) / denominator_scale

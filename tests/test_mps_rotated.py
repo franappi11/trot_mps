@@ -178,8 +178,8 @@ def test_rotated_trial_validates_its_input():
     Ca, Cb, _ = _rotated_ghf(R, (3, 2))
     gmps = sd_to_gmps(Ca, Cb, mode="maximal")
     tensors = rotate_spin(gmps.tensors, R)
-    with pytest.raises(TypeError, match="real"):
-        make_mps_trial([t.astype(complex) for t in tensors], nelec=(3, 2))
+    # complex trials are accepted since complex MPS-CPMC (tests/test_complex_mps.py); used as they are here
+    assert make_mps_trial([t.astype(complex) for t in tensors], nelec=(3, 2)).is_complex
     with pytest.raises(ValueError, match="4"):
         make_mps_trial([t[:, :3] for t in tensors], nelec=(3, 2))
     with pytest.raises(ValueError, match="bond"):
@@ -358,10 +358,6 @@ def test_three_rotation_approaches_and_the_rotated_ghf_run_identically(
     nelec, walkers, rotation, floor, dt, sd_propagator
 ):
     """Projection by enumeration, the MPO and the rotated trial used as it is all reproduce the rotated GhfTrial."""
-    if sd_propagator == "fast":
-        assert floor <= 0.5 and dt * U <= 0.4 + 1e-12  # no site with both proposals floored
-    else:
-        assert floor == 0.0  # cpmc_slow floors half the ratio: its rule and the MPS step's coincide only at 0
     _, ham, sys_ = _model(walkers)
     params = _params(dt=dt, weight_floor=floor)
     R = ROTATIONS[rotation]

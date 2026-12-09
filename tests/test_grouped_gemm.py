@@ -462,3 +462,383 @@ def test_cublas_sector_products_with_every_row_in_no_sector():
     Z = gg.sector_products(jnp.asarray(X), jnp.arange(len(g)), jnp.zeros(G, jnp.int64), spec,
                            gg.pack_blocks(matrices), use_ffi=True)
     assert Z.shape == (len(g), max(spec.ncols))
+
+
+# ============================================================================
+# The propagation's trial GEMMs in cuBLAS (TROT_PROP_GEMM=cublas): cublas_grouped_apply, mapped_products,
+# cublas_summed_apply. Off the GPU (and with use_ffi=False) the products come from XLA's GEMMs; on a GPU with the
+# library built (with TrotMappedProducts: rebuilt on or after 2026-11-03) from the custom calls.
+# ============================================================================
+
+FFI_CHOICES = [False, True]  # use_ffi: XLA's GEMMs, or the custom calls (GPU and library only)
+
+
+def _maybe_ffi(use_ffi):
+    if use_ffi:
+        _require_cublas()
+
+
+@pytest.mark.parametrize("use_ffi", FFI_CHOICES)
+@pytest.mark.parametrize("case", list(CASES))
+def test_cublas_grouped_apply_equals_trial_apply(case, use_ffi):
+    """cublas_grouped_apply (the rows' products by sector_products, put into their sectors' columns) is
+    _trial_apply's output: zeros outside each row's sector's columns and for rows in no sector."""
+    _maybe_ffi(use_ffi)
+    widths, rows, empty, n_none = CASES[case]
+    rng = np.random.default_rng(len(widths) * rows + 1)
+    entries, out_widths, in_sectors, matrices = _site(rng, widths)
+    spec = gg.trial_spec(entries, out_widths, in_sectors)
+    g = _labels(rng, rows, len(widths), empty, n_none)
+    X = _environment(rng, g, in_sectors)
+    got = gg.cublas_grouped_apply(X, jnp.asarray(g), spec, gg.pack_blocks(matrices), use_ffi=use_ffi)
+    want = dense_engine._trial_apply(X, matrices, entries, out_widths)
+    assert got.shape == want.shape
+    _assert_close(got, want)
+
+
+@pytest.mark.parametrize("use_ffi", FFI_CHOICES)
+def test_cublas_grouped_apply_pools_walkers_under_vmap(use_ffi):
+    """Under vmap (and vmapped twice) the walkers' rows go through one call; each walker gets _trial_apply's output."""
+    _maybe_ffi(use_ffi)
+    widths, rows, empty, n_none = CASES["uneven"]
+    rng = np.random.default_rng(31)
+    entries, out_widths, in_sectors, matrices = _site(rng, widths)
+    spec, packed = gg.trial_spec(entries, out_widths, in_sectors), gg.pack_blocks(matrices)
+    gs = [_labels(rng, rows, len(widths), empty, n_none) for _ in range(4)]
+    Xs = jnp.stack([_environment(rng, g, in_sectors) for g in gs])
+    apply = jax.jit(jax.vmap(lambda X, g: gg.cublas_grouped_apply(X, g, spec, packed, use_ffi=use_ffi)))
+    twice = jax.jit(jax.vmap(jax.vmap(lambda X, g: gg.cublas_grouped_apply(X, g, spec, packed, use_ffi=use_ffi))))
+    got = apply(Xs, jnp.asarray(np.stack(gs)))
+    nested = twice(Xs.reshape(2, 2, *Xs.shape[1:]), jnp.asarray(np.stack(gs)).reshape(2, 2, -1))
+    for k in range(4):
+        want = dense_engine._trial_apply(Xs[k], matrices, entries, out_widths)
+        _assert_close(got[k], want)
+        _assert_close(nested[k // 2, k % 2], want)
+
+
+def _mapped_case(case, seed):
+    """A summed site with a walker-first operand, its rows sorted by left sector, the row bases and the column map of
+    cublas_summed_apply's gather: (X, g, perm, counts, row_base, colmap, sspec, packed, entries, right_widths,
+    matrices)."""
+    rng, (Da, Db, G), entries, right_widths, left_sectors, matrices, sspec = _summed_site(case, seed)
+    n_a, n_b, X = _summed_operand(rng, Da, Db, G, right_widths)
+    g = np.asarray(gg.row_sectors(jnp.asarray(n_a), jnp.asarray(n_b), sspec))
+    perm, counts = np.argsort(g, kind="stable"), np.bincount(g, minlength=G + 1)[:G]
+    d_right = sum(right_widths)
+    r = np.arange(Da * Db)
+    row_base = (r // Db) * (2 * Db * 2 * d_right) + (r % Db) * (2 * d_right)
+    kmap = np.asarray(sspec.kmap)
+    colmap = (kmap // d_right % 2) * (Db * 2 * d_right) + (kmap // d_right // 2) * d_right + kmap % d_right
+    return (X, g, perm, counts, row_base, colmap, sspec, gg.pack_blocks([W.T for W in matrices]), entries,
+            right_widths, matrices)
+
+
+@pytest.mark.parametrize("use_ffi", FFI_CHOICES)
+@pytest.mark.parametrize("case", list(SUMMED_CASES))
+def test_mapped_products_are_each_rows_gathered_product(case, use_ffi):
+    """mapped_products: position i of sector s's rows holds row perm[i]'s entries gathered through the column map
+    (x[row_base + colmap]) times the transposed forward block s, which is the row's piece of the summed reference."""
+    _maybe_ffi(use_ffi)
+    X, g, perm, counts, row_base, colmap, sspec, packed, entries, right_widths, matrices = _mapped_case(case, 21)
+    ldz = max(sspec.out_width)
+    Z = np.asarray(gg.mapped_products(jnp.asarray(X), jnp.asarray(row_base), jnp.asarray(perm), jnp.asarray(counts),
+                                      colmap, sspec.K, sspec.k_off, sspec.out_width, sspec.w_off, packed, ldz,
+                                      use_ffi=use_ffi))
+    want = _summed_reference(X, entries, right_widths, matrices, sspec.out_cols)
+    assert Z.shape == (len(g), ldz)
+    for i, row in enumerate(perm[:int(counts.sum())]):
+        s = g[row]
+        piece = want[row, sspec.out_start[s]:sspec.out_start[s] + sspec.out_width[s]]
+        np.testing.assert_allclose(Z[i, :sspec.out_width[s]], piece, rtol=1e-12,
+                                   atol=1e-13 * np.abs(piece).max(initial=1.0))
+
+
+@pytest.mark.parametrize("use_ffi", FFI_CHOICES)
+@pytest.mark.parametrize("case", list(SUMMED_CASES))
+def test_cublas_summed_apply_equals_the_sector_gemms(case, use_ffi):
+    """cublas_summed_apply equals every row through every sector's GEMM (zeros for the rows in no sector), and
+    summed_trial_apply."""
+    _maybe_ffi(use_ffi)
+    X, g, *_, sspec, packed, entries, right_widths, matrices = _mapped_case(case, 22)
+    got = gg.cublas_summed_apply(jnp.asarray(X), jnp.asarray(g), sspec, packed, use_ffi=use_ffi)
+    assert got.shape == (X.shape[0] * X.shape[2], sspec.out_cols)
+    _assert_close(got, _summed_reference(X, entries, right_widths, matrices, sspec.out_cols))
+    _assert_close(got, gg.summed_trial_apply(jnp.asarray(X), jnp.asarray(g), sspec, packed, **TILES["16"]))
+
+
+@pytest.mark.parametrize("use_ffi", FFI_CHOICES)
+def test_cublas_summed_apply_pools_walkers_under_vmap(use_ffi):
+    """Under vmap (and vmapped twice) the walkers are pooled into one call (a absorbs them); each walker gets its own
+    reference."""
+    _maybe_ffi(use_ffi)
+    rng, (Da, Db, G), entries, right_widths, left_sectors, matrices, sspec = _summed_site("uneven", 23)
+    packed = gg.pack_blocks([W.T for W in matrices])
+    walkers = [_summed_operand(rng, Da, Db, G, right_widths) for _ in range(4)]
+    Xs = jnp.stack([jnp.asarray(X) for *_, X in walkers])
+    gs = jnp.stack([gg.row_sectors(jnp.asarray(a), jnp.asarray(b), sspec) for a, b, _ in walkers])
+    apply = lambda X, g: gg.cublas_summed_apply(X, g, sspec, packed, use_ffi=use_ffi)
+    got = jax.jit(jax.vmap(apply))(Xs, gs)
+    twice = jax.jit(jax.vmap(jax.vmap(apply)))(Xs.reshape(2, 2, *Xs.shape[1:]), gs.reshape(2, 2, -1))
+    for k, (_, _, X) in enumerate(walkers):
+        want = _summed_reference(X, entries, right_widths, matrices, sspec.out_cols)
+        _assert_close(got[k], want)
+        _assert_close(twice[k // 2, k % 2], want)
+
+
+def test_mapped_products_with_an_old_library_say_to_rebuild(monkeypatch):
+    """A library loaded without TrotMappedProducts (built before 2026-11-03): the mapped call refuses, naming the
+    build script, before any device call."""
+    X, g, perm, counts, row_base, colmap, sspec, packed, *_ = _mapped_case("single", 24)
+    monkeypatch.setattr(gg, "_FFI", {"library": object()})  # registered, without the mapped target
+    with pytest.raises(RuntimeError, match="build.sh"):
+        gg.mapped_products(jnp.asarray(X), jnp.asarray(row_base), jnp.asarray(perm), jnp.asarray(counts), colmap,
+                           sspec.K, sspec.k_off, sspec.out_width, sspec.w_off, packed, max(sspec.out_width),
+                           use_ffi=True)
+
+
+# ============================================================================
+# The grouped handlers (TROT_CUBLAS_GROUPED=1, 2026-11-19: one gather and one cublasDgemmGroupedBatched per call) and
+# the compact field sweep's products (compact_grouped_apply, dense_engine.FIELD_COMPACT)
+# ============================================================================
+
+def _require_grouped():
+    """A GPU, the library, and its grouped handlers (a library built before 2026-11-19 lacks them)."""
+    _require_cublas()
+    gg._register_ffi()
+    if "grouped" not in gg._FFI:
+        pytest.skip(f"{gg.CUBLAS_LIB} has no grouped handlers: rebuild it (sbatch trot/gmps/cublas_ext/build.sh)")
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_grouped_sector_products_equal_the_per_sector_ones(case):
+    """The grouped handler gives each sorted position its row's product, as the per-sector handler does (to cuBLAS's
+    rounding): one walker, two walkers in one call (the blocks shared), every walker its own blocks, and no row in any
+    sector."""
+    _require_grouped()
+    spec, matrices, g, X, perm, counts, rng, in_sectors = _products_case(case)
+    packed = gg.pack_blocks(matrices)
+
+    def call(grouped):
+        return jax.jit(lambda X, perm, counts, packed: gg.sector_products(X, perm, counts, spec, packed, use_ffi=True,
+                                                                          grouped=grouped))
+
+    for grouped in (True, False):  # each position's defined columns (the rest is undefined in both)
+        Z = call(grouped)(jnp.asarray(X), jnp.asarray(perm), jnp.asarray(counts), packed)
+        _assert_products(Z, X, g, perm, counts, spec, matrices)
+    g2, X2, perm2, counts2 = _products_walker(rng, case, in_sectors)
+    Xs, perms = jnp.stack([X, X2]), jnp.stack([jnp.asarray(perm), jnp.asarray(perm2)])
+    countss = jnp.stack([jnp.asarray(counts), jnp.asarray(counts2)])
+    shared = jax.vmap(call(True), in_axes=(0, 0, 0, None))(Xs, perms, countss, packed)
+    _assert_products(shared[0], X, g, perm, counts, spec, matrices)
+    _assert_products(shared[1], X2, g2, perm2, counts2, spec, matrices)
+    own = jax.vmap(call(True))(Xs, perms, countss, jnp.stack([packed, 2.0 * packed]))
+    _assert_products(own[1], X2, g2, perm2, counts2, spec, [2.0 * W for W in matrices])
+    empty = call(True)(jnp.asarray(X), jnp.arange(len(g)), jnp.zeros(len(spec.N), jnp.int64), packed)
+    assert empty.shape == (len(g), max(spec.ncols))
+
+
+@pytest.mark.parametrize("case", list(SUMMED_CASES))
+def test_grouped_mapped_products_equal_the_per_sector_ones(case):
+    """The grouped mapped handler: each sorted position's gathered product, as the per-sector handler gives it."""
+    _require_grouped()
+    X, g, perm, counts, row_base, colmap, sspec, packed, *_ = _mapped_case(case, 25)
+    ldz = max(sspec.out_width)
+    args = (jnp.asarray(X), jnp.asarray(row_base), jnp.asarray(perm), jnp.asarray(counts), colmap, sspec.K,
+            sspec.k_off, sspec.out_width, sspec.w_off, packed, ldz)
+    got = np.asarray(gg.mapped_products(*args, use_ffi=True, grouped=True))
+    want = np.asarray(gg.mapped_products(*args, use_ffi=True, grouped=False))
+    for i, row in enumerate(perm[:int(counts.sum())]):
+        width = sspec.out_width[g[row]]
+        _assert_close(got[i, :width], want[i, :width])
+
+
+def test_grouped_handlers_without_them_say_to_rebuild(monkeypatch):
+    """TROT_CUBLAS_GROUPED with a library built before 2026-11-19 (no grouped handlers): both calls refuse, naming the
+    build script, before any device call."""
+    spec, matrices, g, X, perm, counts, *_ = _products_case("single")
+    monkeypatch.setattr(gg, "_FFI", {"library": object(), "mapped": True})  # registered, without the grouped targets
+    with pytest.raises(RuntimeError, match="build.sh"):
+        gg.sector_products(X, jnp.asarray(perm), jnp.asarray(counts), spec, gg.pack_blocks(matrices), use_ffi=True,
+                           grouped=True)
+    Xm, gm, permm, countsm, row_base, colmap, sspec, packed, *_ = _mapped_case("single", 26)
+    monkeypatch.setattr(gg, "CUBLAS_GROUPED", True)  # the default from TROT_CUBLAS_GROUPED
+    with pytest.raises(RuntimeError, match="build.sh"):
+        gg.mapped_products(jnp.asarray(Xm), jnp.asarray(row_base), jnp.asarray(permm), jnp.asarray(countsm), colmap,
+                           sspec.K, sspec.k_off, sspec.out_width, sspec.w_off, packed, max(sspec.out_width),
+                           use_ffi=True)
+
+
+def _compact_case(case, seed):
+    """A CASES site in the compact field sweep's terms: (entries, out_widths, in_sectors, matrices, the compact spec,
+    the compact columns, g, the dense environment X and its compact rows Xc)."""
+    widths, rows, empty, n_none = CASES[case]
+    rng = np.random.default_rng(seed)
+    entries, out_widths, in_sectors, matrices = _site(rng, widths)
+    spec = gg.trial_spec(entries, out_widths, in_sectors)
+    w_in, w_out = max(widths), max(out_widths)
+    compact = spec._replace(start=(0,) * len(spec.N), in_cols=w_in)
+    columns = gg.compact_columns(entries, len(spec.N), w_out)
+    g = _labels(rng, rows, len(widths), empty, n_none)
+    X = np.asarray(_environment(rng, g, in_sectors))
+    Xc = np.zeros((rows, w_in))
+    for r, s in enumerate(g):
+        if s < len(widths):
+            _, start, stop = in_sectors[s]
+            Xc[r, :stop - start] = X[r, start:stop]
+    return entries, out_widths, matrices, compact, columns, g, X, Xc
+
+
+def _compact_reference(want, g, entries, out_widths, w_out):
+    """_trial_apply's (rows, 4, D') output moved sector-relative: row r, state p its target sector's columns from 0."""
+    want = np.asarray(want)
+    out_start = np.concatenate(([0], np.cumsum(out_widths)))
+    ref = np.zeros((len(g), 4, w_out))
+    for r, s in enumerate(g):
+        if s < len(entries):
+            for p, k, _, width in entries[s][2]:
+                ref[r, p, :width] = want[r, p, out_start[k]:out_start[k] + width]
+    return ref
+
+
+@pytest.mark.parametrize("use_ffi", FFI_CHOICES)
+@pytest.mark.parametrize("case", list(CASES))
+def test_compact_grouped_apply_is_the_sector_relative_trial_apply(case, use_ffi):
+    """compact_grouped_apply on sector-relative rows gives _trial_apply's products of the dense rows, each state's
+    target sector moved to column 0 (zeros past its width, for a state without a target and for rows in no sector);
+    under vmap the walkers' rows go through one call."""
+    _maybe_ffi(use_ffi)
+    entries, out_widths, matrices, compact, columns, g, X, Xc = _compact_case(case, 41)
+    packed, w_out = gg.pack_blocks(matrices), max(out_widths)
+    want = _compact_reference(dense_engine._trial_apply(jnp.asarray(X), matrices, entries, out_widths), g, entries,
+                              out_widths, w_out)
+    got = gg.compact_grouped_apply(jnp.asarray(Xc), jnp.asarray(g), compact, packed, columns, use_ffi=use_ffi)
+    assert got.shape == (len(g), 4, w_out)
+    _assert_close(got, want)
+    pooled = jax.jit(jax.vmap(lambda X, g: gg.compact_grouped_apply(X, g, compact, packed, columns,
+                                                                    use_ffi=use_ffi)))(
+        jnp.stack([jnp.asarray(Xc), 2.0 * jnp.asarray(Xc)]), jnp.stack([jnp.asarray(g), jnp.asarray(g)]))
+    _assert_close(pooled[0], want)
+    _assert_close(pooled[1], 2.0 * want)
+
+
+# ============================================================================
+# The left walker contractions in one pass (contract_left_kron, TROT_CONTRACT=kron)
+# ============================================================================
+
+KRON_CASES = {  # Da, Db, Da2, Db2, Dv, label range of the walker bonds: small groups, and groups beyond one block
+    "small": (5, 4, 6, 5, 3, 3),
+    "large-groups": (24, 20, 56, 50, 2, 2),  # ~19 targets per label: two blocks of 16
+}
+KRON_TILES = {"default": {}, "narrow": dict(R_A=16, R_B=16, BK=16, BN=16)}
+
+
+def _kron_case(case, seed):
+    """A site of _site's kind seen from contract_left: Y (Da, 2, Db, 2, Dv, Dt') random everywhere (both contractions
+    read only the rows' sectors), walker tensors A (Da, 2, Da2), B (Db, 2, Db2) random, labels whose sums n_a2 + n_b2 +
+    offset reach below, through and above the output sectors, and the site's FusedSpec."""
+    Da, Db, Da2, Db2, Dv, span = KRON_CASES[case]
+    rng = np.random.default_rng(seed)
+    entries, out_widths, in_sectors, _ = _site(rng, (7, 12, 5, 9))
+    starts = np.concatenate(([0], np.cumsum(out_widths)))
+    out_sectors = tuple((N0 + k, int(starts[k]), int(starts[k + 1])) for k in range(len(out_widths)))
+    fspec = gg.fused_spec(entries, out_widths, in_sectors, out_sectors)
+    lo = N0 // 2 - 1
+    n_a, n_b = rng.integers(lo, lo + span, Da), rng.integers(N0 - lo, N0 - lo + span, Db)
+    n_a2 = rng.integers(lo, lo + span + 1, Da2)
+    n_b2 = rng.integers(N0 - lo, N0 - lo + span + 1, Db2)
+    offsets = rng.integers(-1, 2, Dv)
+    Y = rng.standard_normal((Da, 2, Db, 2, Dv, int(starts[-1])))
+    A, B = rng.standard_normal((Da, 2, Da2)), rng.standard_normal((Db, 2, Db2))
+    labels = [jnp.asarray(x, float) for x in (n_a, n_b, n_a2, n_b2)]
+    return jnp.asarray(Y), jnp.asarray(A), jnp.asarray(B), labels, jnp.asarray(offsets), fspec
+
+
+def _sector_rows(labels, offsets, fspec, Dt):
+    """(Da2, Db2, Dv, Dt) bool: the output entries inside their row's sector (the ones an unfilled output defines)."""
+    n_a2, n_b2 = (np.asarray(x).astype(int) for x in labels[2:])
+    N = n_a2[:, None, None] + n_b2[None, :, None] + np.asarray(offsets)[None, None, :]
+    mask = np.zeros(N.shape + (Dt,), bool)
+    for index, value in np.ndenumerate(N):
+        k = value - fspec.out_lo
+        if 0 <= k < len(fspec.out_index) and fspec.out_index[k] >= 0:
+            sector = fspec.out_index[k]
+            mask[index + (slice(fspec.out_start[sector], fspec.out_start[sector] + fspec.out_width[sector]),)] = True
+    return mask
+
+
+@pytest.mark.parametrize("tiles", list(KRON_TILES))
+@pytest.mark.parametrize("case", list(KRON_CASES))
+def test_contract_left_kron_equals_the_two_passes(case, tiles):
+    """contract_left_kron (one pass, the alpha intermediate never written) equals contract_left's two label_contract
+    passes: filled, zeros outside the rows' sectors in both; unfilled, the same on the sector rows. Groups of targets
+    smaller and larger than one block, rows in no sector."""
+    Y, A, B, labels, offsets, fspec = _kron_case(case, 41)
+    want = gg.contract_left_alpha(Y, A, labels[0], labels[1], labels[2], offsets, fspec)
+    want = gg.contract_left_beta(want, B, labels[1], labels[2], labels[3], offsets, fspec, True)
+    got = gg.contract_left_kron(Y, A, B, *labels, offsets, fspec, True, **KRON_TILES[tiles])
+    assert got.shape == want.shape
+    _assert_close(got, want)
+    assert np.abs(np.asarray(want)).max() > 0  # some rows are in sectors
+    mask = _sector_rows(labels, offsets, fspec, Y.shape[-1])
+    unfilled = np.asarray(gg.contract_left_kron(Y, A, B, *labels, offsets, fspec, False, **KRON_TILES[tiles]))
+    _assert_close(unfilled[mask], np.asarray(want)[mask])
+
+
+def test_contract_left_follows_trot_contract(monkeypatch):
+    """contract_left dispatches on CONTRACT (TROT_CONTRACT): kron gives the split result, another value is refused."""
+    Y, A, B, labels, offsets, fspec = _kron_case("small", 42)
+    split = gg.contract_left(Y, A, B, *labels, offsets, fspec)
+    monkeypatch.setattr(gg, "CONTRACT", "kron")
+    _assert_close(gg.contract_left(Y, A, B, *labels, offsets, fspec), split)
+    _assert_close(gg.contract_left(Y, A, B, *labels, None, fspec),
+                  gg.contract_left_kron(Y, A, B, *labels, None, fspec))
+    monkeypatch.setattr(gg, "CONTRACT", "other")
+    with pytest.raises(ValueError, match="TROT_CONTRACT"):
+        gg.contract_left(Y, A, B, *labels, offsets, fspec)
+
+
+# ============================================================================
+# Offsets past 2^31 entries (label_contract, GPU only)
+# ============================================================================
+
+def test_label_contract_offsets_past_2_31_entries():
+    """label_contract's row offsets in int64 (2026-12-01): contract_left_beta at the 8x8's middle sites at walker bond
+    128 (Da2 = Db = Db2 = 128, MPO bond 34, chi_T 2048) reads H (Da2, Db, 2, Dv, Dt), 2.3e9 entries, whose rows
+    a2 >= 121 start past 2^31. With the offset a2 * stride in int32 (program_id's type) it wrapped and those rows were
+    read from outside H: every local energy at measurement bond 128 was garbage (jobs 7533941, 7534601, 7538328), with
+    the conversion and the szsz right. One output sector (every row's labels sum to its key, each b reaching it with
+    one j); the rows past the limit and three before it against an einsum. GPU only (H 18 GB and E 9 GB in float64;
+    the interpreter would take hours), skipped below 40 GB of device memory."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("2.3e9 entries: GPU only")
+    available = (jax.devices()[0].memory_stats() or {}).get("bytes_limit", 0)
+    if available < 40e9:
+        pytest.skip(f"needs ~30 GB of device memory, {available / 1e9:.0f} GB available")
+    Da2, Db, Db2, Dv, Dt = 128, 128, 128, 34, 2048
+    stride = Db * 2 * Dv * Dt  # H's stride of a2, label_contract's in_strides[2] here
+    first = -(-2 ** 31 // stride)  # the first a2 whose rows start past 2^31
+    assert 3 <= first < Da2
+    rng = np.random.default_rng(5)
+    n_b = rng.integers(0, 2, Db)  # source (b, j) reaches the targets' label 1 with j = 1 - n_b
+    pick = 1 - n_b
+    fspec = gg.FusedSpec(trial=None, piece_off=(), piece_target=(), out_start=(0,), out_width=(Dt,), d_out=Dt,
+                         n_lo=0, in_index=(), out_lo=1, out_index=(0,))
+
+    @jax.jit
+    def operand():  # H in one fused pass (no random-bits buffer of its size)
+        shape = (Da2, Db, 2, Dv, Dt)
+        x = sum(c * jax.lax.broadcasted_iota(jnp.float64, shape, k)
+                for k, c in enumerate((0.7310, 1.3712, 2.1131, 0.1733, 0.0113)))
+        return jnp.sin(x)
+
+    H = operand()
+    B = jnp.asarray(rng.standard_normal((Db, 2, Db2)))
+    labels = (jnp.asarray(n_b, float), jnp.zeros(Da2), jnp.ones(Db2), jnp.zeros(Dv, jnp.int32))
+    E = jax.jit(lambda H, B: gg.contract_left_beta(H, B, *labels, fspec, True))(H, B)  # (Da2, Db2, Dv, Dt)
+    rows = np.arange(first - 3, Da2)
+    got = np.asarray(E[rows])
+    del E
+    Hs = H[rows][:, np.arange(Db), pick]  # (rows, Db, Dv, Dt): each b at its j
+    want = np.asarray(jnp.einsum("abvt,bc->acvt", Hs, B[np.arange(Db), pick]))
+    assert np.abs(want).max() > 1.0
+    _assert_close(got, want)

@@ -249,6 +249,7 @@ def _assert_identical_states(sd, mps, *, nodes_positive):
 CAPSTONE_A = [
     pytest.param("uhf", (3, 2), "fast", 1e-3, 0.05, "blocked", id="plain-uhf-32"),
     pytest.param("uhf", (3, 2), "fast", 0.5, 0.1, "blocked", id="floor-uhf-32"),
+    pytest.param("uhf", (3, 2), "slow", 0.5, 0.1, "blocked", id="floor-uhf-32-slow"),
     pytest.param("nodal", (3, 2), "slow", 0.0, 0.1, "blocked", id="nodal-slow-vs-fast"),
     pytest.param("uhf", (3, 2), "fast", 1e-3, 0.05, "dense", id="plain-uhf-32-dense"),
     pytest.param("rhf", (3, 3), "fast", 1e-3, 0.05, "blocked", id="plain-rhf-33"),
@@ -263,12 +264,6 @@ CAPSTONE_A = [
 @pytest.mark.parametrize("kind, nelec, sd_propagator, floor, dt, kernel", CAPSTONE_A)
 def test_sd_and_sd_as_mps_cpmc_runs_are_identical(kind, nelec, sd_propagator, floor, dt, kernel):
     """Plain-SD trot CPMC and the exact SD->MPS run agree block for block (same seed)."""
-    if sd_propagator == "fast":
-        # trot's fast cpmc kills a walker when both proposals at a site are floored (zero stored
-        # overlap) while the MPS step keeps it; floor <= 0.5 with dt*U <= 0.4 avoids that event.
-        assert floor <= 0.5 and dt * U <= 0.4 + 1e-12
-    else:
-        assert floor == 0.0  # cpmc_slow floors half the ratio: the rules coincide only at 0
     L = 6
     h1 = hopping_matrix(L, 1.0)
     ham, sys_ = HamHubbard(h1=jnp.asarray(h1), u=U), _system(L, nelec)
@@ -601,6 +596,67 @@ def test_prepare_mps_cpmc_starts_from_given_walkers_or_rdm1(lattice_model, monke
         prepare(initial_walkers=tuple(s[:3] for s in stack))
 
 
+def test_a_walker_without_overlap_does_not_poison_the_population(lattice_model):
+    """A dead walker (weight 0) whose overlap is also 0, or NaN: its next overlap ratio is x/0 or NaN, and 0 times
+    that was NaN; one NaN weight made the population-control mean NaN and then every weight (YC5x40 U15, 7490144).
+    Now it keeps weight 0, and four half steps give every other walker the weights, overlaps and shift of the same
+    steps with that walker merely dead; all finite."""
+    m = lattice_model
+    trial = _noisy_trial(m.trial, m.nelec, seed=5)
+    params = _params(orbital_plan="adaptive", walker_channel_chi=2, n_prop_steps=2)
+    ops = make_mps_cpmc_ops(m.ham, trial, m.sys, params)
+    ctx = ops.meas_ops.build_meas_ctx(m.ham, trial)
+    walkers = hf.random_field_walkers(m.h1, U, 0.1, *_determinant("uhf", m.h1, m.nelec), n=params.n_walkers,
+                                      steps=10, seed=2)
+    stack = tuple(jnp.asarray(np.stack([w[s] for w in walkers])) for s in range(2))
+    state = ops.prop_ops.init_prop_state(sys=m.sys, ham_data=m.ham, trial_ops=ops.trial_ops, trial_data=trial,
+                                         meas_ops=ops.meas_ops, params=params, meas_ctx=ctx, initial_walkers=stack)
+    prop_ctx = ops.prop_ops.build_prop_ctx(m.ham, None, params)
+    half, data = engine.make_half_step(ctx.kernels, params, 1), ctx.data(prop_ctx)
+    run = jax.jit(lambda s: jax.lax.scan(lambda t, i: (half(t, i, data), None), s, jnp.arange(4))[0])
+    dead = state._replace(weights=state.weights.at[0].set(0.0))
+    want = run(dead)
+    assert np.all(np.isfinite(np.asarray(want.weights))) and float(want.weights[0]) == 0.0
+    for bad in (0.0, np.nan):
+        got = run(dead._replace(overlaps=dead.overlaps.at[0].set(bad)))
+        weights = np.asarray(got.weights)
+        assert np.all(np.isfinite(weights)) and weights[0] == 0.0
+        np.testing.assert_allclose(weights[1:], np.asarray(want.weights)[1:], rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(got.overlaps)[1:], np.asarray(want.overlaps)[1:], rtol=1e-12)
+        np.testing.assert_allclose(float(got.pop_control_ene_shift), float(want.pop_control_ene_shift), rtol=1e-12)
+
+
+def test_e_estimate_start_trial(lattice_model):
+    """prepare_mps_cpmc(e_estimate_start="trial"): the energy estimate and the population-control shift start at the
+    trial's <T|H|T> instead of the start determinant's local energy, which the diagnostics keep
+    (initial_local_energy); the walkers, overlaps and weights are those of the default start; given walkers keep their
+    own mean local energy."""
+    m = lattice_model
+    trial = _noisy_trial(m.trial, m.nelec, seed=5)
+    params = _params(orbital_plan="adaptive", walker_channel_chi=2, measure_channel_chi=64, n_eql_blocks=2,
+                     n_blocks=2, n_prop_steps=2)
+    prepare = partial(prepare_mps_cpmc, sys=m.sys, ham_data=m.ham, trial=trial, params=params, verbose=False)
+    default, from_trial = prepare(), prepare(e_estimate_start="trial")
+    e_trial = float(np.real(from_trial.meas_ctx.measurement.trial_energy))
+    assert abs(e_trial - float(default.state.e_estimate)) > 1e-6  # the noisy trial is no eigenstate
+    assert float(from_trial.state.e_estimate) == e_trial == float(from_trial.state.pop_control_ene_shift)
+    assert from_trial.info["initial_local_energy"] == pytest.approx(default.info["initial_e_estimate"], rel=1e-12)
+    assert from_trial.info["initial_e_estimate"] == e_trial
+    for a, b in ((default.state.overlaps, from_trial.state.overlaps), (default.state.weights, from_trial.state.weights),
+                 (default.state.walkers[0], from_trial.state.walkers[0])):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-12)
+    assert np.all(np.isfinite(np.asarray(run_prepared(from_trial).block_energies)))
+    given = prepare(initial_walkers=tuple(np.asarray(w) for w in default.state.walkers), e_estimate_start="trial")
+    np.testing.assert_allclose(float(given.state.e_estimate), float(default.state.e_estimate), rtol=1e-10)
+    with pytest.raises(ValueError, match="e_estimate_start"):
+        prepare(e_estimate_start="start")
+    # a number: the estimate and the shift start there, for the default start and for given walkers alike
+    for number in (prepare(e_estimate_start=-3.25),
+                   prepare(initial_walkers=tuple(np.asarray(w) for w in default.state.walkers), e_estimate_start=-3.25)):
+        assert float(number.state.e_estimate) == -3.25 == float(number.state.pop_control_ene_shift)
+        np.testing.assert_allclose(np.asarray(number.state.overlaps), np.asarray(default.state.overlaps), rtol=1e-12)
+
+
 def test_blocks_per_call_runs_the_same_blocks_one_compiled_call_at_a_time(lattice_model, monkeypatch):
     """TROT_BLOCKS_PER_CALL (trot.driver.BLOCKS_PER_CALL) = 1: run_qmc calls the jitted block scan one block at a time
     instead of n_eql_blocks // 5 and n_blocks // 10 at a time, so the compiled program does not depend on the block
@@ -835,7 +891,8 @@ def test_record_samples_hands_over_the_walkers_own_measurements(lattice_model, m
     propagation plan itself (the default kernels: right environments walker-first, the MPO's trial-side gathers, all
     walkers converted first behind a barrier), also with the other kernels (TROT_RIGHT_ENVS=trial,
     TROT_MPO_KERNEL=walker, the fused measurement's walkers converted in chunks of 4 without the barrier:
-    TROT_MEASURE_CONVERT_CHUNK=4, TROT_MEASURE_BARRIER=0)."""
+    TROT_MEASURE_CONVERT_CHUNK=4, TROT_MEASURE_BARRIER=0). make_block(record_observables=...) hands over, once per
+    block, the block's energy, weight and szsz: the values it returns (ex_6x6_doped_diag.py's szsz_blocks.npz)."""
     m = lattice_model
     trial = _noisy_trial(m.trial, m.nelec, seed=5)
     if variant == "dense-mpo-other-kernels":
@@ -871,11 +928,19 @@ def test_record_samples_hands_over_the_walkers_own_measurements(lattice_model, m
         seen.append([np.asarray(x) for x in (local_energy, e_ref, weights, comb_index, szsz)])
         return np.int32(0)
 
-    block = mps_cpmc.make_block(record_samples=capture)
+    means = []
+
+    def capture_means(energy, weight, szsz):
+        means.append([np.asarray(x) for x in (energy, weight, szsz)])
+        return np.int32(0)
+
+    block = mps_cpmc.make_block(record_samples=capture, record_observables=capture_means)
     new, obs = jax.jit(lambda s: block(s, observable_names=("szsz",), **kwargs))(state)
     jax.block_until_ready(new)
     jax.effects_barrier()
-    assert len(seen) == 1
+    assert len(seen) == 1 and len(means) == 1
+    for got, want in zip(means[0], (obs.scalars["energy"], obs.scalars["weight"], obs.observables["szsz"])):
+        np.testing.assert_allclose(got, np.asarray(want), rtol=1e-13, atol=1e-15)
     local_energy, e_ref, weights, comb_index, szsz = seen[0]
     n, sites = params.n_walkers, m.h1.shape[0]
     assert local_energy.shape == weights.shape == comb_index.shape == (n,) and szsz.shape == (n, sites, sites)
@@ -896,6 +961,34 @@ def test_record_samples_hands_over_the_walkers_own_measurements(lattice_model, m
     np.testing.assert_allclose(float(obs.scalars["energy"]), np.sum(weights * clipped) / np.sum(weights), rtol=1e-9)
     np.testing.assert_allclose(np.asarray(obs.observables["szsz"]), np.tensordot(weights, szsz, 1) / np.sum(weights),
                                rtol=1e-9, atol=1e-12)
+
+
+def test_save_szsz_blocks_writes_the_runs_szsz_so_far(tmp_path):
+    """ex_6x6_doped_diag.save_szsz_blocks (--szsz-every): every block's szsz, energy and weight and which blocks
+    sample, and from two sampling blocks on their weighted mean and its jackknife error (blocks independent); written
+    through a temporary file that is renamed, each call replacing the last file."""
+    from trot.gmps.ex_6x6_doped_diag import save_szsz_blocks
+    from trot.stat_utils import jackknife_ratios
+
+    rng = np.random.default_rng(11)
+    szsz, energies, weights = rng.standard_normal((5, 4, 4)), rng.standard_normal(5), rng.uniform(0.5, 2.0, 5)
+    path = tmp_path / "szsz_blocks.npz"
+    save_szsz_blocks(path, szsz[:3], list(energies[:3]), list(weights[:3]), n_eql=2)  # one sampling block: no mean
+    with np.load(path) as f:
+        assert "szsz" not in f.files and "szsz_err" not in f.files and int(f["n_eql"]) == 2
+        assert f["sampling"].tolist() == [False, False, True]
+        np.testing.assert_array_equal(f["szsz_blocks"], szsz[:3])
+    save_szsz_blocks(path, szsz, list(energies), list(weights), n_eql=2)
+    assert [p.name for p in tmp_path.iterdir()] == ["szsz_blocks.npz"]
+    s, w = szsz[2:], weights[2:]
+    with np.load(path) as f:
+        np.testing.assert_array_equal(f["szsz_blocks"], szsz)
+        np.testing.assert_array_equal(f["block_energies"], energies)
+        np.testing.assert_array_equal(f["block_weights"], weights)
+        assert f["sampling"].tolist() == [False, False, True, True, True]
+        np.testing.assert_allclose(f["szsz"], np.einsum("b,bij->ij", w, s) / w.sum(), rtol=1e-13)
+        np.testing.assert_allclose(f["szsz_err"], jackknife_ratios(w[:, None, None] * s, w)[1], rtol=1e-13)
+        assert f["szsz_err"].shape == (4, 4) and np.all(f["szsz_err"] > 0)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -965,9 +1058,7 @@ def _diffused_state(trial, ops, h1, Ca, Cb, n_walkers, seed):
 @pytest.mark.parametrize("floor, dt", [(1e-3, 0.05), (0.5, 0.1)])
 def test_step_matches_trot_fast_cpmc_on_sd_trials(floor, dt):
     """Three MPS steps with an SD trial as an MPS equal trot's fast cpmc step with the GhfTrial: same walkers,
-    weights, shift, nodes and RNG, overlaps up to the trial's constant factor. The walkers stay near the trial,
-    so no site has both proposals floored (where trot's cpmc kills the walker and the MPS step keeps it);
-    floor 0.5 separates the floor on the ratio (both) from cpmc_slow's floor on half the ratio."""
+    weights, shift, nodes and RNG, overlaps up to the trial's constant factor."""
     L, nelec = 6, (3, 2)
     h1 = hopping_matrix(L, 1.0)
     ham, sys_ = HamHubbard(h1=jnp.asarray(h1), u=U), _system(L, nelec)

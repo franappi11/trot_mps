@@ -42,6 +42,7 @@ from trot.trial.mps import (
     PHYSICAL_CHARGE,
     MpsTrial,
     _hashable_charges,
+    _norm2,
     as_mps_trial,
     check_trial,
     check_walker,
@@ -298,6 +299,39 @@ def test_mps_trial_is_a_pytree_with_static_labels(lattice, name):
     for other, other_trial in lattice.trials.items():
         if other != name:
             assert jax.tree_util.tree_structure(other_trial) != treedef
+
+
+@pytest.mark.parametrize("name", TRIALS)
+def test_mps_trial_tensors_stay_on_the_host(lattice, name):
+    """make_mps_trial keeps the dense tensors as host numpy arrays (the contexts gather their own device blocks from
+    them; on the device they took 7.7 GB at chi_T 2048 and would take 30.7 GB at 4096), and the trial is normalised."""
+    trial = lattice.trials[name]
+    assert all(type(A) is np.ndarray and A.dtype == np.float64 for A in trial.tensors)
+    env = np.ones((1, 1))
+    for A in trial.tensors:
+        env = np.einsum("ab,apc,bpd->cd", env, A, A)
+    assert abs(env.item() - 1.0) < 1e-11  # make_mps_trial rescales beyond 1e-12
+
+
+@pytest.mark.parametrize("name", ["ed", "rotated_sd"])
+def test_norm2_on_the_device_equals_the_host_contraction(lattice, name):
+    """_norm2 (contracted by JAX) against NumPy on an unnormalised random MPS; make_mps_trial normalises a trial
+    scaled by 3 back through its first tensor (same labels, the state unchanged)."""
+    rng = np.random.default_rng(2026)
+    bonds = [1, 4, 9, 6, 4, 1]
+    tensors = [rng.normal(size=(bonds[i], 4, bonds[i + 1])) for i in range(len(bonds) - 1)]
+    env = np.ones((1, 1))
+    for A in tensors:
+        env = np.einsum("ab,apc,bpd->cd", env, A, A)
+    assert abs(_norm2(tensors) / env.item() - 1.0) < 1e-13
+
+    trial = lattice.trials[name]
+    scaled = list(trial.tensors)
+    scaled[2] = 3.0 * scaled[2]
+    rebuilt = make_mps_trial(scaled, trial.charge_arrays(), nelec=NELEC, rdm1=np.asarray(trial.rdm1))
+    assert rebuilt.charges == trial.charges
+    assert abs(_norm2(rebuilt.tensors) - 1.0) < 1e-13
+    np.testing.assert_allclose(3.0 * rebuilt.tensors[0], trial.tensors[0], rtol=0, atol=1e-14)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -604,10 +638,11 @@ def test_validation_errors(chain, lattice):
         make_mps_trial(tensors, NELEC)  # pyright: ignore[reportCallIssue]  # nelec is keyword-only
     with pytest.raises(TypeError, match="nelec by keyword"):
         make_mps_trial(tensors, NELEC, nelec=NELEC)  # an nelec-like pair passed as charges
-    with pytest.raises(TypeError, match="complex tensors"):
-        make_mps_trial([t.astype(complex) for t in tensors], nelec=NELEC)
-    with pytest.raises(TypeError, match="rdm1 must be real"):
-        make_mps_trial(tensors, gmps.charges, nelec=NELEC, rdm1=rdm1.astype(complex))
+    # complex trials and Hermitian complex rdm1 are allowed since complex MPS-CPMC (tests/test_complex_mps.py)
+    assert make_mps_trial([t.astype(complex) for t in tensors], nelec=NELEC).is_complex
+    make_mps_trial(tensors, gmps.charges, nelec=NELEC, rdm1=rdm1.astype(complex))
+    with pytest.raises(ValueError, match="rdm1 must be Hermitian"):
+        make_mps_trial(tensors, gmps.charges, nelec=NELEC, rdm1=rdm1 + 0.1j * np.triu(np.ones_like(rdm1), 1))
     with pytest.raises(ValueError, match="rdm1 must have shape"):
         make_mps_trial(tensors, gmps.charges, nelec=NELEC, rdm1=rdm1[0])
     with pytest.raises(ValueError, match="zero norm"):
@@ -620,9 +655,11 @@ def test_validation_errors(chain, lattice):
     walker = _jnp_walker(*lattice.walkers[0])
     complex_walker = (walker[0].astype(jnp.complex128), walker[1])
     # mps_overlap no longer validates (the checks were commented out for speed); the checks it used are
-    # check_walker / check_trial, which the measurement kernels and the step still call
-    with pytest.raises(TypeError, match="real floating-point"):
-        check_walker(complex_walker)
+    # check_walker / check_trial, which the measurement kernels and the step still call. Complex walkers are
+    # allowed since complex MPS-CPMC; integer ones are not.
+    check_walker(complex_walker)
+    with pytest.raises(TypeError, match="floating-point"):
+        check_walker((walker[0].astype(jnp.int32), walker[1]))
     check_walker(walker)
     other = mps_trial_from_sd(*hf.staggered_determinant(lattice.h1, 3, 3))
     with pytest.raises(ValueError, match="does not match the walker plan"):

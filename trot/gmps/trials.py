@@ -30,7 +30,8 @@ from typing import NamedTuple
 import numpy as np
 
 from trot.gmps.dmrg import DMRG_INITS, dmrg_h1, resolve_init
-from trot.ham.hubbard import hopping_matrix, square_hopping_matrix
+from trot.gmps.trial_files import TRIAL_FILE_EXPECTATIONS, read_trial_file, save_trial_file  # noqa: F401
+from trot.ham.hubbard import check_h1, hopping_matrix, square_hopping_matrix
 from trot.meas.mps import CHANNEL_CHARGE, apply_mpo, compress_mps, hubbard_mpo_from_h1
 from trot.trial.mps import (
     PHYSICAL_CHARGE,
@@ -82,7 +83,16 @@ def _same(a, b) -> bool:
 
 def describe_h1(h1) -> Lattice:
     """The lattice behind a real symmetric one-body matrix: an open, periodic or antiperiodic chain (sites in order),
-    an Lx x Ly square lattice of trot.ham.hubbard.square_hopping_matrix (site x * Ly + y), or "general"."""
+    an Lx x Ly square lattice of trot.ham.hubbard.square_hopping_matrix (site x * Ly + y), or "general". A complex
+    (Peierls phases) or per-spin (2, L, L) h1 is always "general", named by a hash of all its entries."""
+    h1 = np.asarray(h1)
+    if np.iscomplexobj(h1) or h1.ndim == 3:
+        n = h1.shape[-1]
+        digest = hashlib.sha1(np.ascontiguousarray(np.round(h1.astype(complex), 12)).tobytes()).hexdigest()[:10]
+        off = np.abs(h1[..., ~np.eye(n, dtype=bool)])
+        kind = "c" if np.iscomplexobj(h1) else ""
+        return Lattice("general", f"h1{kind}{'s' if h1.ndim == 3 else ''}-{digest}", n,
+                       float(off.max()) if off.size else 0.0)
     h1 = np.asarray(h1, dtype=float)
     n = len(h1)
     off = h1[~np.eye(n, dtype=bool)]
@@ -169,7 +179,12 @@ def load_or_make_dmrg_trial(h1, u, nelec, *, chi, sweeps, seed=0, init="auto", c
     """The DMRG trial of HamHubbard(h1, u) at nelec: read from cache_dir when present, else made by
     trot.gmps.dmrg.dmrg_h1 (pyblock3, imported only then) and written there. init: "auto" (the Neel product state
     where defined, else random), "neel", "random" or "warm" (load only). mpo, schedule and tol default to
-    dmrg_defaults(describe_h1(h1)). A cached file that stores h1 must match this h1."""
+    dmrg_defaults(describe_h1(h1)). A cached file that stores h1 must match this h1. pyblock3's DMRG is real-only: a
+    complex or per-spin h1 needs a trial made elsewhere (e.g. block2 SZ|CPX, hofstadter/hofstadter_cylinder_trial.py)
+    and loaded with load_trial_file."""
+    if np.iscomplexobj(h1) or np.ndim(h1) == 3:
+        raise NotImplementedError("the pyblock3 DMRG trial is real-only: make a complex trial with block2 and load it "
+                                  "with trot.gmps.trials.load_trial_file (run_mps_cpmc.py --trial-file)")
     h1 = np.asarray(h1, dtype=float)
     init = resolve_trial_init(init, h1, nelec)
     lattice = describe_h1(h1)
@@ -257,14 +272,14 @@ def export_trial(path, tensors, charges, h1, u, dmrg_energy, references, start, 
     (H|trial>, dense-compressed), q{i} (bond labels), e_dmrg, gamma (spin-resolved rdm1), h1, the plan reference
     (reference_up/dn) and the walkers' start (start_up/dn). With htrial_file (block-form H|trial>) no H{i} is written
     and the file's path is stored instead. Written atomically: runs sharing a trial may export it together."""
-    h1 = np.asarray(h1, dtype=float)
+    h1 = check_h1(h1)  # real or complex Hermitian, (L, L) or (2, L, L)
     tensors = [np.asarray(A) for A in tensors]
     extra = {}
     if htrial_file is not None:
         H = []
         extra["htrial_file"] = str(htrial_file)
     else:
-        H = compress_mps(apply_mpo(hubbard_mpo_from_h1(h1, float(u)), tensors))
+        H = compress_mps(apply_mpo(hubbard_mpo_from_h1(h1, u), tensors))
     gamma = np.stack(one_rdm(tensors)) if gamma is None else np.asarray(gamma)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,6 +295,32 @@ def export_trial(path, tensors, charges, h1, u, dmrg_energy, references, start, 
 
 
 # ---------------------------------------------------------------------------------------------
+# Trial files: a trial made elsewhere (block2 SZ|CPX for a complex h1) with its Hamiltonian
+# ---------------------------------------------------------------------------------------------
+# The format and the writer are NumPy only (trot.gmps.trial_files: block2's venv writes them); here the MpsTrial.
+
+
+class TrialFile(NamedTuple):
+    """A trial file (trot.gmps.trial_files.save_trial_file): the Hamiltonian it belongs to and the trial."""
+
+    h1: np.ndarray  # (L, L) or (2, L, L), real or complex Hermitian
+    u: float | np.ndarray  # scalar or (L,)
+    nelec: tuple
+    trial: object  # trot.trial.mps.MpsTrial
+    energy: float | None  # <T|H|T> / <T|T> as the maker computed it
+    meta: dict  # free-form description (lattice, flux, DMRG settings, ...)
+    expectations: dict  # TRIAL_FILE_EXPECTATIONS present in the file
+
+
+def load_trial_file(path) -> TrialFile:
+    """Read a trial file: the MpsTrial (make_mps_trial: labels checked, normalised, complex when its tensors are) and
+    the Hamiltonian it belongs to."""
+    data = read_trial_file(path)
+    trial = make_mps_trial(data["tensors"], data["charges"], nelec=data["nelec"], rdm1=data["rdm1"])
+    return TrialFile(data["h1"], data["u"], data["nelec"], trial, data["energy"], data["meta"], data["expectations"])
+
+
+# ---------------------------------------------------------------------------------------------
 # H|trial> in block form (6x6 and larger lattices)
 # ---------------------------------------------------------------------------------------------
 #
@@ -291,6 +332,11 @@ def export_trial(path, tensors, charges, h1, u, dmrg_energy, references, start, 
 # trial_times_h and compress_mps_qn on this form: the same bonds, labels, sector matrices and rank cut.
 
 PHYSICAL_INDEX = {tuple(int(x) for x in q): p for p, q in enumerate(PHYSICAL_CHARGE)}
+
+
+def _blocks_dtype(site: dict):
+    """complex for a block-form site with a complex block (a complex trial or h1), float otherwise."""
+    return complex if any(np.iscomplexobj(B) for B in site.values()) else float
 
 
 def _shift(q, dq):
@@ -320,7 +366,7 @@ def from_blocks(blocks, charges):
     tensors = []
     for k, site in enumerate(blocks):
         left, right = _charge_index(charges[k]), _charge_index(charges[k + 1])
-        A = np.zeros((len(charges[k]), 4, len(charges[k + 1])))
+        A = np.zeros((len(charges[k]), 4, len(charges[k + 1])), _blocks_dtype(site))
         for (ql, p, qr), block in site.items():
             A[np.ix_(left[ql], [p], right[qr])] = block[:, None, :]
         tensors.append(A)
@@ -337,10 +383,11 @@ def overlap_blocks(bra, ket):
             E = np.ones((1, 1)) if k == 0 else env.get(key[0])
             if Y is None or E is None:
                 continue
-            term = X.T @ E @ Y
+            term = X.conj().T @ E @ Y
             new[key[2]] = new[key[2]] + term if key[2] in new else term
         env = new
-    return float(sum(v.sum() for v in env.values()))  # the last bond is 1 x 1
+    total = sum(v.sum() for v in env.values())  # the last bond is 1 x 1
+    return complex(total) if np.iscomplexobj(total) else float(total)
 
 
 def _htrial_bonds(W, trial_charges):
@@ -403,6 +450,7 @@ def trial_times_h_blocks(W, trial_blocks, trial_charges):
     """trial_times_h in block form: the same bonds, labels and entries (each entry is one MPO coefficient times one
     trial entry, as in the dense product), no dense tensors."""
     delta, active, charges, layout = _htrial_layout(W, trial_charges)
+    dtype = complex if (np.iscomplexobj(W) or any(_blocks_dtype(site) == complex for site in trial_blocks)) else float
     tensors = []
     for k in range(len(trial_blocks)):
         (left_offset, left_size), (right_offset, right_size) = layout[k], layout[k + 1]
@@ -412,7 +460,7 @@ def trial_times_h_blocks(W, trial_blocks, trial_charges):
                 L, p, R = key
                 if _shift(L, PHYSICAL_CHARGE[p]) != R:
                     raise AssertionError(f"an MPO channel does not conserve the charge at site {k}")
-                site[key] = np.zeros((left_size[L], right_size[R]))
+                site[key] = np.zeros((left_size[L], right_size[R]), dtype)
             r0, c0 = left_offset[(jl, qc)], right_offset[(jr, qd)]
             site[key][r0:r0 + B.shape[0], c0:c0 + B.shape[1]] += coefficient * B
         tensors.append(site)
@@ -428,6 +476,7 @@ def compress_blocks_qn(tensors, charges, relative_tolerance=1.0e-13, consume=Fal
     discarded: an optional dict that gets, for every bond i, the discarded weight sum(s^2 below the cut) / sum(s^2):
     the squared relative norm error of the state that bond's cut makes."""
     A = tensors if consume else [dict(site) for site in tensors]
+    dtype = complex if any(_blocks_dtype(site) == complex for site in A) else float  # complex trial or h1
     Q = [np.asarray(q, int).reshape(-1, 2) for q in charges]
     d = len(PHYSICAL_CHARGE)
     for i in range(len(A) - 1):
@@ -440,7 +489,7 @@ def compress_blocks_qn(tensors, charges, relative_tolerance=1.0e-13, consume=Fal
             following.setdefault(ql, []).append((p, qr, X))
         site, after, labels = {}, {}, []
         for c, r, k in _label_sectors(rows, Q[i + 1]):
-            M = np.zeros((len(r), len(k)))  # rows l * d + p in increasing order: one p per l
+            M = np.zeros((len(r), len(k)), dtype)  # rows l * d + p in increasing order: one p per l
             for ql, p, X in by_right.get(c, ()):
                 M[np.searchsorted(r, left[ql] * d + p)] = X
             q, rr = np.linalg.qr(M)
@@ -471,7 +520,7 @@ def compress_blocks_qn(tensors, charges, relative_tolerance=1.0e-13, consume=Fal
                     width += len(right[qr])
             if width != len(k):
                 raise AssertionError(f"sector {c} at bond {i}: {width} columns, compress_mps_qn has {len(k)}")
-            M = np.zeros((len(r), width))
+            M = np.zeros((len(r), width), dtype)
             for p, qr, start, w in parts:
                 X = A[i].get((c, p, qr))
                 if X is not None:
@@ -501,7 +550,7 @@ def compress_blocks_qn(tensors, charges, relative_tolerance=1.0e-13, consume=Fal
     return A, tuple(Q)
 
 
-def energy_plan_bytes(charges):
+def energy_plan_bytes(charges, itemsize=8):
     """Upper bound of the device memory make_factorized_plan gives H|trial>'s blocks: every label shared with the
     walkers, per site transitions x largest left group x largest right group (the plan pads each bond to its largest
     group)."""
@@ -510,7 +559,7 @@ def energy_plan_bytes(charges):
     for k in range(len(charges) - 1):
         transitions = sum(_shift(c, dq) in groups[k + 1] for c in groups[k] for dq in PHYSICAL_CHARGE)
         total += transitions * max(map(len, groups[k].values())) * max(map(len, groups[k + 1].values()))
-    return 8 * total
+    return itemsize * total
 
 
 def htrial_cache_file(trial_path, relative_tolerance=1.0e-13) -> Path:
@@ -552,7 +601,8 @@ def _unpack_blocks(data, n):
     return blocks, charges
 
 
-def load_or_make_htrial(trial_path, h1, u, trial_np, trial_charges, mps_energy, say=print, relative_tolerance=1.0e-13):
+def load_or_make_htrial(trial_path, h1, u, trial_np, trial_charges, mps_energy, say=print, relative_tolerance=1.0e-13,
+                        gamma=None):
     """The compressed, charge-labelled H|trial> in block form (tensors, labels) and a dict with <trial|H|trial>, the
     uncompressed bonds, the trial's rdm1 (gamma), the compression's relative_tolerance and its discarded weight per
     bond (None for a cache file made before it was recorded).
@@ -564,9 +614,12 @@ def load_or_make_htrial(trial_path, h1, u, trial_np, trial_charges, mps_energy, 
 
     relative_tolerance: the rank cut of the compression (compress_blocks_qn). The default keeps H|trial> to roundoff;
     a larger one gives smaller bonds, an approximate H|trial> whose error the log reports (the discarded weight and
-    <trial|H|trial> against pyblock3's energy, which must agree to 1e-8 or nothing is saved)."""
-    h1 = np.asarray(h1, dtype=float)
-    n = len(h1)
+    <trial|H|trial> against pyblock3's energy, which must agree to 1e-8 or nothing is saved).
+
+    gamma: the trial's (2, L, L) gamma_s[i, j] = <c+_is c_js> when it is known (a trial file's rdm1, transposed): it is
+    stored as it is instead of one_rdm's, which costs O(L^2 chi_T^3) on the host (YC3 x 40 at chi_T 512: ~30 min)."""
+    h1 = check_h1(h1)  # real or complex Hermitian, (L, L) or (2, L, L)
+    n = h1.shape[-1]
     path = htrial_cache_file(trial_path, relative_tolerance) if trial_path is not None else None
     if path is not None and path.exists():
         with np.load(path) as data:
@@ -586,7 +639,7 @@ def load_or_make_htrial(trial_path, h1, u, trial_np, trial_charges, mps_energy, 
         return (blocks, charges), info
 
     clock, seconds = time.perf_counter, {}
-    W = hubbard_mpo_from_h1(h1, float(u))
+    W = hubbard_mpo_from_h1(h1, u)
     trial_blocks = to_blocks(trial_np, trial_charges)
     exact_bonds = [len(q) for q in _htrial_bonds(W, trial_charges)[2]]
     say(f"H|trial> (MPO bond {W.shape[1]}) uncompressed bonds {exact_bonds}: "
@@ -601,9 +654,10 @@ def load_or_make_htrial(trial_path, h1, u, trial_np, trial_charges, mps_energy, 
     del exact
     seconds["compress"] = clock() - start
     stored = sum(X.nbytes for site in blocks for X in site.values())
-    energy = overlap_blocks(trial_blocks, blocks) / overlap_blocks(trial_blocks, trial_blocks)
+    energy = float(np.real(overlap_blocks(trial_blocks, blocks)) / np.real(overlap_blocks(trial_blocks, trial_blocks)))
+    itemsize = np.dtype(_blocks_dtype(blocks[0])).itemsize  # 16 for a complex trial or h1
     say(f"H|trial> compressed bonds {[len(q) for q in charges]}: {stored / 1e9:.2f} GB in blocks; "
-        f"device energy-plan blocks at most {energy_plan_bytes(charges) / 1e9:.1f} GB", flush=True)
+        f"device energy-plan blocks at most {energy_plan_bytes(charges, itemsize) / 1e9:.1f} GB", flush=True)
     weights = np.asarray([discarded[i] for i in sorted(discarded)])
     say(f"H|trial> compression at relative tolerance {relative_tolerance:g}: discarded weight per bond at most "
         f"{weights.max():.1e}, summed {weights.sum():.1e} (a relative norm error of about {weights.sum() ** 0.5:.1e})",
@@ -614,9 +668,11 @@ def load_or_make_htrial(trial_path, h1, u, trial_np, trial_charges, mps_energy, 
         if abs(energy - mps_energy) > 1e-8 * max(1.0, abs(mps_energy)):
             # two MPOs of the same Hamiltonian (hubbard_mpo_from_h1 here, the DMRG's in pyblock3)
             raise AssertionError(f"<trial|H|trial> = {energy} but pyblock3 gives {mps_energy}; H|trial> not saved")
-    start = clock()
-    gamma = np.stack(one_rdm(trial_np))
-    seconds["rdm1"] = clock() - start
+    if gamma is None:
+        start = clock()
+        gamma = np.stack(one_rdm(trial_np))
+        seconds["rdm1"] = clock() - start
+    gamma = np.asarray(gamma)
     say("H|trial> times: " + ", ".join(f"{k} {v:.1f} s" for k, v in seconds.items()), flush=True)
     if path is not None:
         tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")

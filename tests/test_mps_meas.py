@@ -421,7 +421,14 @@ def test_ctx_trial_energy_is_trial_expectation(case, kernel):
 def _complex_h1():
     h1 = _lattice_h1().astype(complex)
     h1[0, 1] += 0.1j
-    h1[1, 0] -= 0.1j  # Hermitian, but complex
+    h1[1, 0] -= 0.1j  # Hermitian, but complex: accepted since complex MPS-CPMC (tests/test_complex_mps.py)
+    return h1
+
+
+def _non_hermitian_complex_h1():
+    h1 = _lattice_h1().astype(complex)
+    h1[0, 1] += 0.1j
+    h1[1, 0] += 0.1j  # symmetric but not Hermitian
     return h1
 
 
@@ -434,7 +441,7 @@ def _asymmetric_h1(delta):
 @pytest.mark.parametrize(
     "h1",
     [
-        pytest.param(_complex_h1(), id="complex"),
+        pytest.param(_non_hermitian_complex_h1(), id="complex_non_hermitian"),
         pytest.param(_lattice_h1()[:, :5], id="non_square"),
         pytest.param(np.ones(6), id="one_dimensional"),
         pytest.param(_asymmetric_h1(3e-12), id="asymmetric_3e-12"),
@@ -442,9 +449,20 @@ def _asymmetric_h1(delta):
     ],
 )
 def test_hubbard_h1_rejects_invalid(h1):
-    """hubbard_h1 raises ValueError for complex, non-square or (beyond 1e-12) asymmetric h1."""
+    """hubbard_h1 raises ValueError for non-Hermitian, non-square or (beyond 1e-12) asymmetric h1."""
     with pytest.raises(ValueError):
         hubbard_h1(HamHubbard(h1=h1, u=U))
+
+
+def test_hubbard_h1_accepts_complex_hermitian_and_per_spin():
+    """A complex Hermitian h1 (Peierls phases) and a per-spin (2, L, L) h1 pass, exactly Hermitised."""
+    h1 = _complex_h1()
+    out = hubbard_h1(HamHubbard(h1=h1, u=U))  # pyright: ignore[reportArgumentType]
+    assert out.dtype == np.complex128 and np.array_equal(out, out.conj().T)
+    np.testing.assert_allclose(out, h1, rtol=0, atol=1e-15)
+    both = hubbard_h1(HamHubbard(h1=np.stack([h1, h1.conj()]), u=U))  # pyright: ignore[reportArgumentType]
+    assert both.shape == (2, 6, 6)
+    hubbard_mpo_from_h1(both, U)
 
 
 def test_hubbard_h1_symmetrises_tiny_asymmetry_exactly():

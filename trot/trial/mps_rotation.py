@@ -126,8 +126,10 @@ def rotate_spin_mpo(tensors, charges, R, *, nelec=None, relative_tolerance=1.0e-
 
     Returns (tensors, charges, norm2) with norm2 = <P U T|P U T>. Raises
     ValueError for input without valid (N_up, N_dn) labels, and when the sector holds less than
-    1e-12 of the norm.
+    1e-12 of the norm. Real tensors only (apply_rotation_mpo works in float64): TypeError for complex ones.
     """
+    if any(np.iscomplexobj(A) for A in tensors):
+        raise TypeError("rotate_spin_mpo needs real tensors: complex (Peierls-phase) trials cannot be spin-rotated")
     A = _real_tensors(tensors)
     L = len(A)
     nelec_in = _labelled_sector(A, charges)
@@ -165,10 +167,12 @@ def rotated_rdm1(rdm1, R) -> np.ndarray:
     U(R)^dag c+_{i,s} U(R) = sum_t R[s, t] c+_{i,t} and the up-down blocks of |T> vanish, so
     rho'_s = sum_t R[s, t]^2 rho_t. This is what make_mps_trial computes by default for
     rotate_spin output, and trot's get_rdm1_block_diag of GhfTrial(kron(R, I_L) @ block_diag(Ca, Cb))
-    for |T> = SD(Ca, Cb).
+    for |T> = SD(Ca, Cb). A complex rdm1 (a trial with Peierls phases) stays complex: R is real, and the blocks keep
+    their phases.
     """
     R = np.asarray(R, dtype=float)
-    return np.einsum("st,tij->sij", R**2, np.asarray(rdm1, dtype=float))
+    rdm1 = np.asarray(rdm1)
+    return np.einsum("st,tij->sij", R**2, rdm1 if np.iscomplexobj(rdm1) else rdm1.astype(float))
 
 
 def rotate_mps_trial(trial: MpsTrial, R, *, nelec=None, rdm1=None) -> MpsTrial:

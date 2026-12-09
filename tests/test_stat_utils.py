@@ -4,6 +4,7 @@ import pytest
 from trot.stat_utils import (
     _autocovariance_fft,
     _pick_plateau_with_status,
+    blocking_analysis_ratio,
     gamma_analysis_components,
     gamma_analysis_ratio,
 )
@@ -51,6 +52,18 @@ def test_blocking_plateau_status_distinguishes_plateau_from_fallback():
 
     assert plateau[3:] == (True, "plateau")
     assert fallback[3:] == (False, "near_maximum_fallback")
+
+
+def test_raw_ratio_block_errors_include_zero_weight_blocks():
+    weights = np.array([0., 2., -1., 2., 2., 1.])
+    sums = np.array([3., -2., 4., -6., -5., -1.])
+    mean = sums.sum() / weights.sum()
+    gamma = gamma_analysis_ratio(sums, weights, input_is_numerator=True, print_q=False)
+    assert gamma["mu"] == pytest.approx(mean)
+    np.testing.assert_allclose(gamma["influence"], (sums - mean * weights) / weights.mean())
+    blocking = blocking_analysis_ratio(sums, weights, [1], input_is_numerator=True, print_q=False)
+    loo = (sums.sum() - sums) / (weights.sum() - weights)
+    assert blocking["se_star"] == pytest.approx(np.sqrt((len(loo) - 1) * np.var(loo)))
 
 
 def test_gamma_ratio_is_invariant_to_rescaling_weights():

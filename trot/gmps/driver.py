@@ -16,6 +16,7 @@ import json
 import shutil
 import time
 import warnings
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -41,7 +42,9 @@ from trot.trial.mps import (
     make_mps_trial_ops,
     make_walker_plan,
     measurement_plan,
+    natural_occupation_stats,
     natural_orbitals,
+    needs_complex_walkers,
     rhf_orbitals,
 )
 
@@ -54,7 +57,7 @@ class MpsCpmcOps(NamedTuple):
 
 
 def make_mps_cpmc_ops(ham_data, trial_data: MpsTrial, sys, params, htrial=None, pairing=None, plan=None,
-                      measure_plan=None) -> MpsCpmcOps:
+                      measure_plan=None, two_point=None, entanglement=None) -> MpsCpmcOps:
     """Walker plan and trot ops for trial_data (an MpsTrial) with QmcParamsMps settings.
 
     htrial: optional precomputed H|trial> (tensors or block form, labels, trial_energy) for energy_kernel="blocked"
@@ -63,12 +66,24 @@ def make_mps_cpmc_ops(ham_data, trial_data: MpsTrial, sys, params, htrial=None, 
     plan, measure_plan: optional prebuilt walker plan (e.g. trot.gmps.allocation.trained_walker_plan) and measurement
     plan; by default the plan is made from params (make_walker_plan) and the measurement plan from
     params.measure_channel_chi on it.
+    two_point: optional trot.meas.mps.TwoPointSpec, which adds its "one_body" / "spsm" observables.
+    entanglement: optional trot.meas.mps.EntanglementSpec, which adds the "entanglement" observable.
+
+    A complex trial or h1 (complex walkers, phaseless constraint) needs the sector conversion and the blocked or dense
+    energy: the dense walker plans and the MPO energy (trot.gmps.dense_engine, cuBLAS / Triton kernels) are real-only.
     """
     if not isinstance(trial_data, MpsTrial):
         raise TypeError(
             "trial_data must be an MpsTrial; convert pyblock3/dense trials with "
             "trot.trial.mps.as_mps_trial and pass that same object to run_qmc"
         )
+    if getattr(params, "hs_channel", "spin") == "charge" and not needs_complex_walkers(ham_data, trial_data):
+        raise ValueError("hs_channel='charge' samples complex HS fields: it needs complex walkers, i.e. a complex h1 "
+                         "or trial (cast a real model's h1 and trial tensors to complex)")
+    if needs_complex_walkers(ham_data, trial_data) and (
+            params.energy_kernel == "mpo" or getattr(params, "walker_conversion", "sector") == "dense"):
+        raise NotImplementedError("complex trials or h1 run on sector walker plans with energy_kernel 'blocked' or "
+                                  "'dense': the dense conversion and the MPO energy are real-only")
     if plan is None:
         plan = make_walker_plan(ham_data, trial_data, sys, params)
     chi = getattr(params, "measure_channel_chi", None)
@@ -86,11 +101,20 @@ def make_mps_cpmc_ops(ham_data, trial_data: MpsTrial, sys, params, htrial=None, 
         # a dense plan always measures with a sector plan, even at its own bond
         if measure_plan is None and chi is not None and (plan.dense is not None or chi != params.walker_channel_chi):
             measure_plan = measurement_plan(plan, chi)
+    if measure_plan is not None and measure_plan is not plan and plan.dense is None:
+        # the walker plan only propagates: it may take the size-bucketed overlap plan (engine.PROP_BUCKET_RATIO);
+        # set before any context or kernel reads engine.overlap_plan_for
+        plan.caches[engine.PROPAGATION_ONLY] = True
+    if measure_plan is not None and measure_plan is not plan and measure_plan.dense is None:
+        # the measurement plan only measures: its overlap layout and two-point families may take size classes
+        # (engine.MEASURE_BUCKET_RATIO); likewise set before its context and kernels are built
+        measure_plan.caches[engine.MEASUREMENT_ONLY] = True
     return MpsCpmcOps(
         plan=plan,
         trial_ops=make_mps_trial_ops(plan),
         meas_ops=make_mps_meas_ops_hubbard(plan, energy_kernel=params.energy_kernel, htrial=htrial, pairing=pairing,
-                                           measure_plan=measure_plan),
+                                           measure_plan=measure_plan, two_point=two_point,
+                                           entanglement=entanglement),
         prop_ops=make_prop_ops(ham_data, sys, plan),
     )
 
@@ -113,12 +137,15 @@ def run_qmc_chunk_sizes(params) -> set[int]:
 def _plan_fidelity(S, plan) -> float:
     """|gauge|^2: the fidelity the orbital plan keeps for determinant S (1 for exact plans)."""
     _, rows = channel_angles(np.asarray(S), plan, xp=np)
-    return float(np.linalg.det(np.stack([rows[i] for i in np.flatnonzero(plan.occupation)]))) ** 2
+    return float(abs(np.linalg.det(np.stack([rows[i] for i in np.flatnonzero(plan.occupation)])))) ** 2
 
-def mps_diagnostics(ham_data, trial, ops: MpsCpmcOps, params, meas_ctx, state=None, start=None) -> dict:
+def mps_diagnostics(ham_data, trial, ops: MpsCpmcOps, params, meas_ctx, state=None, start=None,
+                    start_energy=None) -> dict:
     """The run's static diagnostics (trial, H|trial>, walker plan, start determinant, engine layout), as a dict for
     the result record; print_diagnostics prints it. start: (description, Sa, Sb) of the walkers' start when it is not
-    params.walker_start's determinant (prepare_mps_cpmc's start_rdm1 or initial_walkers: Sa, Sb of walker 0)."""
+    params.walker_start's determinant (prepare_mps_cpmc's start_rdm1 or initial_walkers: Sa, Sb of walker 0).
+    start_energy: the start's local energy when the energy estimate starts elsewhere (prepare_mps_cpmc's
+    e_estimate_start="trial"); default the state's estimate."""
     plan = ops.plan
     plan_a, plan_b = plan.orbital_plans
     gates = lambda p: int(p.block_sizes.sum() - len(p.block_sizes))
@@ -140,7 +167,7 @@ def mps_diagnostics(ham_data, trial, ops: MpsCpmcOps, params, meas_ctx, state=No
         trial_sector_weight=trial.sector_weight,
         trial_energy=float(measure.trial_energy),
         energy_kernel=measure.kernel,
-        htrial_bonds_max=int(max(measure.h_bond_dims)),
+        htrial_bonds_max=int(max(measure.h_bond_dims, default=0)),  # 0: no H|trial> (energy "two_point")
         gates=gates(plan_a),
         gates_beta=gates(plan_b),
         walker_bonds_max=int(plan.dense.chi) ** 2 if plan.dense is not None else int(max(map(len, plan.walker_charges))),
@@ -148,10 +175,16 @@ def mps_diagnostics(ham_data, trial, ops: MpsCpmcOps, params, meas_ctx, state=No
                                     for b in plan.bond_plans],
         walker_start=walker_start,
         plan_infidelity=[1 - _plan_fidelity(Sa, plan_a), 1 - _plan_fidelity(Sb, plan_b)],
+        # how far the trial's rdm1 is from a determinant's (a Mott insulator: occupations near 1/2)
+        natural_occupations=[natural_occupation_stats(np.asarray(trial.rdm1)[s], trial.nelec[s]) for s in range(2)],
     )
     if state is not None:
         info["initial_e_estimate"] = float(state.e_estimate)
-        info["initial_overlap"] = float(np.asarray(state.overlaps)[0])
+        info["initial_local_energy"] = float(state.e_estimate) if start_energy is None else float(start_energy)
+        overlap = np.asarray(state.overlaps)[0]
+        info["initial_overlap"] = float(overlap) if not np.iscomplexobj(overlap) else float(abs(overlap))
+        if np.iscomplexobj(overlap):
+            info["initial_overlap_phase"] = float(np.angle(overlap))
     dense = plan.dense
     info.update(
         walker_qr=engine.resolve_walker_qr(plan.walker_qr),
@@ -190,7 +223,8 @@ def print_diagnostics(info: dict, params, dmrg=None) -> None:
             print(f"  DMRG variational energy {dmrg.variational_energy:.12f}")
         print(f"  DMRG initial state: {dmrg.init}")
     print(f"  <T|H|T>/<T|T> = {info['trial_energy']:.12f} ({info['energy_kernel']} kernel, "
-          f"H|T> bonds max {info['htrial_bonds_max']})")
+          + (f"H|T> bonds max {info['htrial_bonds_max']})" if info["htrial_bonds_max"] else
+             "no H|T>: the mixed one-body G within the hopping range and the double occupancy)"))
     if "setup_seconds" in info:
         print("  setup: " + ", ".join(f"{k} {v:.1f} s" for k, v in info["setup_seconds"].items()))
     print(f"walker plan: {params.orbital_plan} gates {info['gates']}, {info['gates_beta']}; reference "
@@ -209,8 +243,16 @@ def print_diagnostics(info: dict, params, dmrg=None) -> None:
     start = info.get("walker_start", f"the {params.walker_start} determinant")
     print(f"  walkers start from {start}; orbital-plan infidelity "
           f"{info['plan_infidelity'][0]:.1e}, {info['plan_infidelity'][1]:.1e}")
+    if info.get("natural_occupations"):
+        print("  trial natural occupations (up; down): " + "; ".join(
+            f"{o['fractional']} of {o['n_orbitals']} in [0.1, 0.9], entropy {o['entropy']:.3f}, gap at N {o['gap']:.4f}"
+            for o in info["natural_occupations"]))
     if "initial_e_estimate" in info:
-        print(f"  start: overlap {info['initial_overlap']:.6e}, local energy {info['initial_e_estimate']:.10f}")
+        local = info.get("initial_local_energy", info["initial_e_estimate"])
+        source = "given" if info.get("e_estimate_source") == "given" else "from the trial's <T|H|T>"
+        print(f"  start: overlap {info['initial_overlap']:.6e}, local energy {local:.10f}"
+              + ("" if local == info["initial_e_estimate"] else
+                 f"; energy estimate {source} {info['initial_e_estimate']:.10f}"))
     if info.get("dense") is not None:
         d = info["dense"]
         print(f"  dense walker legs: bond {d['bond']} per channel, centre moves by {d['move']}, charge gap "
@@ -236,12 +278,13 @@ def print_diagnostics(info: dict, params, dmrg=None) -> None:
 def make_block_logger(path, n_equilibration, tag="", base_block_fn=blocks.block):
     """Wrap a block function so each block's scalars are appended to a JSONL file
     the moment the block finishes: raw values, before trot's outlier rejection,
-    so partial runs survive and every block keeps its index."""
+    so partial runs survive and every block keeps its index. The MPS block's reweighted estimator
+    (trot.prop.mps_cpmc.REWEIGHT_KEYS: energy_rw, weight_rw, ...) is logged too when the block gives it."""
     counter = iter(range(1 << 62))
     start = time.perf_counter()
     result_spec = jax.ShapeDtypeStruct((), jnp.int32)
 
-    def write(energy, weight, e_estimate, nodes):
+    def write(extra_keys, energy, weight, e_estimate, nodes, *extra):
         block = next(counter)
         record = dict(
             tag=tag,
@@ -253,23 +296,32 @@ def make_block_logger(path, n_equilibration, tag="", base_block_fn=blocks.block)
             node_encounters=int(nodes),
             seconds=time.perf_counter() - start,
         )
+        record.update({key: float(value) for key, value in zip(extra_keys, extra)})
         with Path(path).open("a") as stream:
             stream.write(json.dumps(record) + "\n")
         return np.int32(0)
 
-    def block_fn(state, **kwargs):
-        state, obs = base_block_fn(state, **kwargs)
-        jax.experimental.io_callback(
-            write,
-            result_spec,
-            obs.scalars["energy"],
-            obs.scalars["weight"],
-            state.e_estimate,
-            state.node_encounters,
-            ordered=True,
-        )
-        return state, obs
+    def logged(block):  # the block (or its measurement part), then the line of the block it ends
+        def run(state, **kwargs):
+            state, obs = block(state, **kwargs)
+            extra_keys = tuple(key for key in mps_cpmc.REWEIGHT_KEYS if key in obs.scalars)
+            jax.experimental.io_callback(
+                partial(write, extra_keys),
+                result_spec,
+                obs.scalars["energy"],
+                obs.scalars["weight"],
+                state.e_estimate,
+                state.node_encounters,
+                *(obs.scalars[key] for key in extra_keys),
+                ordered=True,
+            )
+            return state, obs
+        return run
 
+    block_fn = logged(base_block_fn)
+    propagate, measure = getattr(base_block_fn, "propagate", None), getattr(base_block_fn, "measure", None)
+    if propagate is not None and measure is not None:  # TROT_SPLIT_BLOCK's parts (trot.driver.make_run_blocks)
+        block_fn.propagate, block_fn.measure = propagate, logged(measure)
     return block_fn
 
 
@@ -374,11 +426,13 @@ class MpsCpmcRun(NamedTuple):
 
 def prepare_mps_cpmc(*, sys, params, ham_data, trial, htrial=None, pairing=None, state=None, mesh=None, dmrg=None,
                      verbose=True, plan=None, measure_plan=None, recompute_overlaps=False, initial_walkers=None,
-                     start_rdm1=None) -> MpsCpmcRun:
+                     start_rdm1=None, two_point=None, entanglement=None, e_estimate_start="walkers") -> MpsCpmcRun:
     """Ops, contexts, the walkers' start and the diagnostics for an MpsTrial.
 
     htrial: optional precomputed H|trial> (tensors or block form, labels, trial_energy), energy_kernel="blocked".
     pairing: optional PairingSpec for the "pairing" observable (see make_mps_cpmc_ops).
+    two_point: optional TwoPointSpec for the "one_body" / "spsm" observables (see make_mps_cpmc_ops).
+    entanglement: optional EntanglementSpec for the "entanglement" observable (see make_mps_cpmc_ops).
     dmrg: the trot.gmps.dmrg.DmrgTrial the trial came from, for the printout.
     plan, measure_plan: optional prebuilt walker / measurement plans (make_mps_cpmc_ops).
     recompute_overlaps: with a given state, replace its overlaps by <trial|walker> under this run's walker plan. A run
@@ -389,7 +443,19 @@ def prepare_mps_cpmc(*, sys, params, ham_data, trial, htrial=None, pairing=None,
     determinant, e.g. another run's saved walkers: their overlaps and local energies come from this run's plans
     (trot.prop.mps_cpmc.init_prop_state). start_rdm1: a (2, n_sites, n_sites) rdm1 whose natural-orbital determinant
     every walker starts from, e.g. a UHF determinant's [Ca Ca^T, Cb Cb^T]. Neither goes with state, nor with the other.
+    e_estimate_start: where the energy estimate (the population-control shift's reference and the outlier rule's,
+    relaxed towards the block energies by params.shift_ema per block) starts when every walker starts on one
+    determinant: "walkers" (trot's default, that determinant's local energy) or "trial" (the trial's <T|H|T> / <T|T>).
+    One determinant's local energy can be far off when its overlap with the trial is tiny: the YC5x40 U15 natural start
+    (overlap 2.6e-13) had -93.56 against block energies near -74.97, and the estimate was still 15 below them after 11
+    blocks (7490144). With given walkers or a given state the estimate is theirs. A number starts it there whatever the
+    start: the outlier rule replaces every local energy farther than sqrt(2 / dt) (20 at dt 0.005) from the estimate by
+    the estimate, so a start farther than that from the answer never moves (2026-11-23, 8x8 with the U_eff = 2 singlet
+    trial: start -9.25, stuck there for 60 blocks against ~-45). info keeps the start's local energy
+    (initial_local_energy) apart from the estimate (initial_e_estimate).
     """
+    if not (e_estimate_start in ("walkers", "trial") or isinstance(e_estimate_start, (int, float))):
+        raise ValueError(f"e_estimate_start must be 'walkers', 'trial' or a number, got {e_estimate_start!r}")
     if sys.walker_kind.lower() != "unrestricted":
         raise ValueError("MPS-CPMC needs walker_kind='unrestricted'")
     for name in ("orbital_plan", "walker_channel_chi", "energy_kernel", "plan_reference"):
@@ -412,7 +478,8 @@ def prepare_mps_cpmc(*, sys, params, ham_data, trial, htrial=None, pairing=None,
     clock, seconds = time.perf_counter, {}
     start = clock()
     # walker plan (orbital and bond plans, circuit)
-    ops = make_mps_cpmc_ops(ham_data, trial, sys, params, htrial, pairing, plan=plan, measure_plan=measure_plan)
+    ops = make_mps_cpmc_ops(ham_data, trial, sys, params, htrial, pairing, plan=plan, measure_plan=measure_plan,
+                            two_point=two_point, entanglement=entanglement)
     seconds["walker_plan"] = clock() - start
     start = clock()
     meas_ctx = ops.meas_ops.build_meas_ctx(ham_data, trial)  # H|trial>, layouts, padded blocks
@@ -429,8 +496,21 @@ def prepare_mps_cpmc(*, sys, params, ham_data, trial, htrial=None, pairing=None,
                                              initial_walkers=initial_walkers, rdm1=start_rdm1, mesh=mesh)
         jax.block_until_ready(state)
         seconds["walker_start"] = clock() - start  # compile included
-    info = mps_diagnostics(ham_data, trial, ops, params, meas_ctx, state, start=walker_start)
+        start_energy = float(state.e_estimate)  # the start determinant's local energy (or the given walkers' mean)
+        trial_energy = getattr(meas_ctx.measurement, "trial_energy", None)
+        if e_estimate_start == "trial" and initial_walkers is None and trial_energy is not None:
+            estimate = jnp.asarray(float(np.real(trial_energy)), dtype=state.e_estimate.dtype)
+            state = state._replace(e_estimate=estimate, pop_control_ene_shift=estimate)
+        elif isinstance(e_estimate_start, (int, float)):  # a given number, e.g. a reference E_0 (any start)
+            estimate = jnp.asarray(float(e_estimate_start), dtype=state.e_estimate.dtype)
+            state = state._replace(e_estimate=estimate, pop_control_ene_shift=estimate)
+    else:
+        start_energy = None
+    info = mps_diagnostics(ham_data, trial, ops, params, meas_ctx, state, start=walker_start,
+                           start_energy=start_energy)
     info["setup_seconds"] = {k: round(v, 1) for k, v in seconds.items()}
+    if isinstance(e_estimate_start, (int, float)):
+        info["e_estimate_source"] = "given"
     if verbose:
         print_diagnostics(info, params, dmrg)
     return MpsCpmcRun(sys, params, ham_data, trial, ops, meas_ctx, prop_ctx, state, info)
@@ -495,6 +575,22 @@ def run_prepared(run: MpsCpmcRun, *, block_fn=None, mesh=None, target_error=None
         warnings.warn(message, stacklevel=2)
         print(f"[mps] {message}", flush=True)
     return result
+
+
+def memory_probe(run: MpsCpmcRun, *, block_fn=None, observable_names=()) -> dict | None:
+    """XLA's memory analysis of the run's block program without running it (trot.driver's TROT_MEMORY_REPORT line):
+    the jitted block scan run_qmc would call (make_run_blocks with the run's params, n_chunks as set, the block batch
+    of TROT_BLOCKS_PER_CALL or run_qmc's), compiled for the prepared state and data. Returns the bytes (temp, argument,
+    output, alias, generated_code, total, n_chunks), or None without an analysis. With the persistent compilation cache
+    on, a later run with the same settings loads this compile."""
+    from trot.driver import _auto_chunk_probe_n_blocks, _report_compiled_memory, make_run_blocks
+
+    run_blocks = make_run_blocks(block_fn=mps_cpmc.block if block_fn is None else block_fn, sys=run.sys,
+                                 params=run.params, trial_ops=run.ops.trial_ops, meas_ops=run.ops.meas_ops,
+                                 prop_ops=run.ops.prop_ops, observable_names=tuple(observable_names))
+    return _report_compiled_memory(run_blocks, run.params, run.state, ham_data=run.ham_data, trial_data=run.trial,
+                                   meas_ctx=run.meas_ctx, prop_ctx=run.prop_ctx,
+                                   n_blocks=_auto_chunk_probe_n_blocks(run.params))
 
 
 def run_warmup(run: MpsCpmcRun, n_blocks, *, block_fn=None, observable_names=()):
@@ -587,6 +683,8 @@ def run_qmc_mps(
     observable_names=(),
     htrial=None,
     pairing=None,
+    two_point=None,
+    entanglement=None,
 ):
     """CPMC for a HamHubbard with an MPS trial, through trot.driver.run_qmc.
 
@@ -596,6 +694,7 @@ def run_qmc_mps(
       or e.g. make_block_logger(...) for a JSONL log.
     htrial: optional precomputed H|trial> (see prepare_mps_cpmc).
     pairing: optional PairingSpec: adds the "pairing" observable, (2, n_rows, L) [s, d], to observable_names.
+    two_point, entanglement: optional TwoPointSpec / EntanglementSpec for their observables (see make_mps_cpmc_ops).
     Returns trot's QmcResult.
     """
     dmrg = None
@@ -607,7 +706,8 @@ def run_qmc_mps(
         trial = dmrg.trial
     else:
         trial = as_mps_trial(trial_data, nelec=sys.nelec)
-    run = prepare_mps_cpmc(sys=sys, params=params, ham_data=ham_data, trial=trial, htrial=htrial, pairing=pairing, state=state,
+    run = prepare_mps_cpmc(sys=sys, params=params, ham_data=ham_data, trial=trial, htrial=htrial, pairing=pairing,
+                           two_point=two_point, entanglement=entanglement, state=state,
                            mesh=mesh, dmrg=dmrg)
     return run_prepared(run, block_fn=block_fn, mesh=mesh, target_error=target_error,
                         observable_names=observable_names)

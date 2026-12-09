@@ -145,3 +145,66 @@ def to_block2_mps(sites, n_up, n_dn, driver, tag="KET"):
     ket = umps.finalize()
     ket, _ = driver.adjust_mps(ket, dot=2)  # two-site form: the first sweep contracts sites 0 and 1
     return ket
+
+
+def from_block2_sites(driver, ket, *, cpx=False, tag="EXPORT"):
+    """A block2 SZ MPS as site_blocks' block form, without a dense tensor: per site {(left (N_up, N_dn), p): matrix
+    (rows in the left sector, columns in shift(left, p))}. The ket is copied (tag) and brought to one-site form; its
+    UnfusedMPS holds per site and local state the blocks ((left quantum, right quantum), (rows, 1, columns)), with the
+    local basis of to_block2_mps (PHYSICAL, no extra sign). For states too large to densify (the YC5 D1000 reference,
+    SZ bond ~3000: ~100 GB dense): trial_symmetry.translation_overlaps_blocks reads this form."""
+    module = bx
+    if cpx:
+        import block2.cpx.sz as module
+
+    one_site, _ = driver.adjust_mps(driver.copy_mps(ket, tag=tag), dot=1)
+    one_site.load_data()
+    umps = module.UnfusedMPS(one_site)
+    n = umps.n_sites
+    as_pair = lambda q: ((q.n + q.twos) // 2, (q.n - q.twos) // 2)  # SZ(n, 2 S_z) -> (n_up, n_dn)
+    sites = []
+    for j in range(n):
+        basis, site = umps.info.basis[j], {}
+        for k in range(basis.n):
+            p = PHYSICAL.index(as_pair(basis.quanta[k]))
+            for (q_left, q_right), matrix in umps.tensors[j].data[k]:
+                block = np.array(matrix, copy=True)
+                left = as_pair(q_left)
+                if as_pair(q_right) != shift(left, p):
+                    raise AssertionError(f"site {j}: block {left} -> {as_pair(q_right)} through the local state {p}")
+                site[(left, p)] = block.reshape(block.shape[0], block.shape[-1])
+        sites.append(site)
+    return sites
+
+
+def from_block2_mps(driver, ket, *, cpx=False, tag="EXPORT"):
+    """A block2 SZ MPS (SymmetryTypes.SZ, or SZ | CPX with cpx=True) as trot's dense charge-labelled d=4 MPS: the
+    inverse of to_block2_mps. Returns (tensors, labels): tensors (D_left, 4, D_right) (complex128 when cpx), labels
+    the (N_up, N_dn) bond labels counted from the left ((D, 2) int arrays), every bond's sectors laid out in sorted
+    order. The blocks are from_block2_sites' (with the local basis of to_block2_mps: PHYSICAL, no extra sign:
+    to_block2_mps reproduces energies to 1e-8). An SU(2) MPS must be converted first (driver.mps_change_to_sz)."""
+    sites = from_block2_sites(driver, ket, cpx=cpx, tag=tag)
+    n = len(sites)
+    dims = [{} for _ in range(n + 1)]  # per bond: sector -> dimension, from both neighbouring sites
+    for j, site in enumerate(sites):
+        for (left, p), B in site.items():
+            for bond, sector, size in ((j, left, B.shape[0]), (j + 1, shift(left, p), B.shape[1])):
+                if dims[bond].setdefault(sector, size) != size:
+                    raise AssertionError(f"bond {bond}, sector {sector}: dimensions {dims[bond][sector]} and {size}")
+    offsets, labels = [], []
+    for sectors in dims:
+        offset, rows, start = {}, [], 0
+        for sector in sorted(sectors):
+            offset[sector] = start
+            rows += [sector] * sectors[sector]
+            start += sectors[sector]
+        offsets.append((offset, start))
+        labels.append(np.asarray(rows, int).reshape(-1, 2))
+    tensors = []
+    for j, site in enumerate(sites):
+        A = np.zeros((offsets[j][1], 4, offsets[j + 1][1]), complex if cpx else float)
+        for (left, p), B in site.items():
+            r0, c0 = offsets[j][0][left], offsets[j + 1][0][shift(left, p)]
+            A[r0:r0 + B.shape[0], p, c0:c0 + B.shape[1]] = B
+        tensors.append(A)
+    return tensors, tuple(labels)

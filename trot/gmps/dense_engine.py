@@ -17,6 +17,11 @@ keeps its particle-number structure (DenseSpec.trial):
             blocks of all four physical states side by side (sector_trial_blocks; the right environments likewise per
             right sector): about 1 / n_sectors of the full matrices' multiply-adds.
   "dense"   the full trial matrices (engine.dense_trial_blocks): one GEMM per site, zeros multiplying zeros.
+A trial with (N_up, N_dn) bond labels (an unrotated SZ trial, or an SU(2) singlet converted to SZ:
+dmrg_trial_su2_block2.py) is blocked on both labels by default (TROT_DENSE_LABELS=pair, sector_layout): the sector of
+(N_up, N_dn) is a contiguous slice keyed N_up stride + N_dn, the four physical states go to (N_up + n_up(p), N_dn +
+n_dn(p)), and the walker's environment rows (a, b) meet only the sector of their own pair (n_a, n_b) (keyed_labels),
+not every pair with the same sum. A spin-rotated trial has N labels alone and stays blocked on N.
 The overlap, the right environments and the HS field sweep (engine.field_sweep) follow the sector engine's structure and
 semantics, and the plan is used through the same Kernels interface (engine.kernels_for), so trot's step, block and
 driver run on it unchanged. Local energies and observables are not available here: they come from a sector measurement
@@ -40,10 +45,51 @@ from trot.walkers import _qr as qr_with_det
 
 N_PHYSICAL = (0, 1, 1, 2)  # electrons of the local states p = n_alpha + 2 n_beta
 
+# How a trial with (N_up, N_dn) bond labels is blocked (sector_layout, read when a layout is made): "pair" (the default
+# since 2026-11-19) on both labels, each sector keyed N_up stride + N_dn; "number" on N = N_up + N_dn alone (the layout
+# before, every (N_up, N_dn) of one N in one sector). A trial with particle-number labels alone (spin-rotated, used as
+# it is) has number keys either way. The same products in both: pair only skips the rows and columns whose labels
+# cannot match (exact zeros), so the energies agree to rounding.
+DENSE_LABELS = os.environ.get("TROT_DENSE_LABELS", "pair")
+DENSE_LABEL_MODES = ("pair", "number")
+# stride = the largest N_dn label + PAIR_MARGIN: a row's key n_a stride + n_b + its MPO channel's offset (N_dn changes
+# by at most 1 per channel, 2 allowed) never equals another (N_up, N_dn)'s key
+PAIR_MARGIN = 3
+
 
 # ============================================================================
 # The trial in particle-number sectors
 # ============================================================================
+
+def label_stride(charges, mode=None) -> int:
+    """The alpha stride of the sector keys of a trial with these bond labels: 1 (keys N = N_up + N_dn: labels of N
+    alone, or mode "number") or, for (N_up, N_dn) labels in mode "pair", max N_dn + PAIR_MARGIN (keys N_up stride +
+    N_dn). mode: DENSE_LABELS by default."""
+    mode = DENSE_LABELS if mode is None else mode
+    if mode not in DENSE_LABEL_MODES:
+        raise ValueError(f"TROT_DENSE_LABELS must be one of {DENSE_LABEL_MODES}, not {mode!r}")
+    qs = [label_array(q) for q in charges]
+    if mode == "number" or any(q.shape[1] != 2 for q in qs):
+        return 1
+    return int(max(q[:, 1].max(initial=0) for q in qs)) + PAIR_MARGIN
+
+
+def keyed_labels(labels, layout):
+    """The walker's bond labels (dense_converter(plan, labelled=True): alpha per bond, beta per bond) as the grouped
+    kernels read them: the alpha labels times the layout's stride, the beta ones as they are, so that a row (a, b)'s
+    key n_a stride + n_b (plus an MPO channel's offset) is the key of the trial sector it can meet. Unchanged for
+    number keys (stride 1), without labels or without a sector layout."""
+    stride = getattr(layout, "stride", 1)
+    if labels is None or stride == 1:
+        return labels
+    return [q * stride for q in labels[0]], labels[1]
+
+
+def label_bound(layout, n_sites) -> int:
+    """A bound on the keys n_a stride + n_b of the walker's rows (the fused kernel's label groups): 2 L + 1 for number
+    keys (labels count electrons), (max N_up + 1) stride for pair keys."""
+    groups = getattr(layout, "groups", 0)
+    return int(groups) if getattr(layout, "stride", 1) > 1 else 2 * int(n_sites) + 1
 
 class SiteLayout(NamedTuple):
     """One site's trial blocks. forward: per left sector with a target, (start, stop, cols) with cols the
@@ -56,23 +102,37 @@ class SiteLayout(NamedTuple):
 
 
 class SectorLayout(NamedTuple):
-    """The trial bonds' order and sectors: orders[k] the reached states of bond k sorted by particle number (the
-    environments' t index), sectors[k] its (N, start, stop) slices; sites[i] the SiteLayout of site i; stats for the
-    diagnostics."""
+    """The trial bonds' order and sectors: orders[k] the reached states of bond k sorted by their key (the
+    environments' t index), sectors[k] its (key, start, stop) slices; sites[i] the SiteLayout of site i; stats for the
+    diagnostics. stride: the keys' alpha stride (label_stride; 1: the key is N, else N_up stride + N_dn); groups: with
+    pair keys the bound on the walker rows' keys (label_bound)."""
     orders: tuple
     sectors: tuple
     sites: tuple
     stats: dict
+    stride: int = 1
+    groups: int = 0
 
 
-def sector_layout(charges) -> SectorLayout:
+def physical_keys(stride=1) -> np.ndarray:
+    """The key each local state p = n_alpha + 2 n_beta adds: n_alpha stride + n_beta (N_PHYSICAL for stride 1)."""
+    return grouped_gemm.physical_keys(stride)
+
+
+def sector_layout(charges, mode=None) -> SectorLayout:
     """The SectorLayout of a trial with these bond labels ((N_up, N_dn) pairs or N; negative entries mark unreached
-    states, dropped)."""
+    states, dropped), its sectors keyed by N or, for (N_up, N_dn) labels in mode "pair" (DENSE_LABELS by default), by
+    N_up stride + N_dn (label_stride)."""
+    stride = label_stride(charges, mode)
+    shift = physical_keys(stride)
     orders, sectors = [], []
+    up_max = 0
     for q in charges:
         q = label_array(q)
-        n = q.sum(axis=1)
+        n = q.sum(axis=1) if stride == 1 else q[:, 0] * stride + q[:, 1]
         reached = np.flatnonzero(np.all(q >= 0, axis=1))
+        if stride > 1 and len(reached):
+            up_max = max(up_max, int(q[reached, 0].max()))
         order = reached[np.argsort(n[reached], kind="stable")]
         values = n[order]
         bounds = []
@@ -92,7 +152,7 @@ def sector_layout(charges) -> SectorLayout:
         for N, start, stop in left:
             cols, offset = [], 0
             for p in range(4):
-                k = right_of.get(N + N_PHYSICAL[p])
+                k = right_of.get(N + int(shift[p]))
                 if k is not None:
                     cols.append((p, k, offset, rw[k]))
                     offset += rw[k]
@@ -103,7 +163,7 @@ def sector_layout(charges) -> SectorLayout:
         for N, start, stop in right:
             cols, offset = [], 0
             for p in range(4):
-                k = left_of.get(N - N_PHYSICAL[p])
+                k = left_of.get(N - int(shift[p]))
                 if k is not None:
                     cols.append((p, k, offset, lw[k]))
                     offset += lw[k]
@@ -115,8 +175,10 @@ def sector_layout(charges) -> SectorLayout:
                  trial_mac_ratio=round(mac_dense / max(mac_sector, 1), 2),
                  sectors_max=max(len(s) for s in sectors),
                  sector_size_max=max(stop - start for s in sectors for _, start, stop in s),
-                 unreached=int(sum(len(label_array(q)) for q in charges) - sum(len(o) for o in orders)))
-    return SectorLayout(tuple(orders), tuple(sectors), tuple(sites), stats)
+                 unreached=int(sum(len(label_array(q)) for q in charges) - sum(len(o) for o in orders)),
+                 labels="pair" if stride > 1 else "number")
+    groups = (up_max + 1) * stride if stride > 1 else 0
+    return SectorLayout(tuple(orders), tuple(sectors), tuple(sites), stats, stride, groups)
 
 
 def sector_trial_blocks(fixed, layout: SectorLayout, xp=jnp, device=False) -> tuple:
@@ -138,14 +200,14 @@ def sector_trial_blocks(fixed, layout: SectorLayout, xp=jnp, device=False) -> tu
 
 def dense_overlap_plan(plan, charges) -> engine.DensePlan:
     """The DensePlan of a dense walker plan for a trial with these (hashable) labels, cached on the plan: with the
-    trial's SectorLayout (DenseSpec.trial "sector") or without (the full matrices)."""
-    key = ("dense_overlap_plan", charges)
+    trial's SectorLayout (DenseSpec.trial "sector"; its keys as DENSE_LABELS says) or without (the full matrices)."""
+    key = ("dense_overlap_plan", charges, DENSE_LABELS)
     overlap_plan = plan.caches.get(key)
     if overlap_plan is None:
         if plan.dense.trial == "dense":
             overlap_plan = engine.DensePlan(int(plan.norb), dict(trial="dense"))
         else:
-            layout = sector_layout(charges)
+            layout = sector_layout(charges, DENSE_LABELS)
             overlap_plan = engine.DensePlan(int(plan.norb), dict(trial="sector", **layout.stats), layout)
         plan.caches[key] = overlap_plan
     return overlap_plan
@@ -201,24 +263,27 @@ def _fused(grouped):
     return grouped is not None and isinstance(grouped[2], grouped_gemm.FusedSpec)
 
 
-def _fused_apply():
+def _fused_apply(dtype=None):
     """The fused kernel of TRIAL_GEMM: the trial GEMM in Triton (fused_trial_apply) or, with cublas, in cuBLAS
-    (cublas_fused_apply); the same arguments."""
-    return grouped_gemm.cublas_fused_apply if TRIAL_GEMM == "cublas" else grouped_gemm.fused_trial_apply
+    (cublas_fused_apply); the same arguments. The cuBLAS custom calls are float64 only: operands of another dtype
+    (TROT_MEASURE_PRECISION's float32) take the Triton kernel, whose float32 dots follow grouped_gemm.dot_precision."""
+    if TRIAL_GEMM == "cublas" and (dtype is None or jnp.dtype(dtype) == jnp.float64):
+        return grouped_gemm.cublas_fused_apply
+    return grouped_gemm.fused_trial_apply
 
 
-def _site_rows(n_first, n_second, spec, offsets, n_sites, next_rows=None, fill=True):
-    """A site's grouped argument: (labels, TrialSpec, offsets) for the grouped trial GEMM; for the fused kernel also the
-    bound on the label sums (2 L + 1) and with TRIAL_GEMM blocked (or cublas) the labels next_rows of the output bond,
-    in the same (first, second) order as the output's rows, and with fill=False a last False: the energy step's output
-    environment is then left undefined outside its rows' sectors (no zero fill; mpo_contract, whose next step reads
-    nothing else)."""
+def _site_rows(n_first, n_second, spec, offsets, bound, next_rows=None, fill=True):
+    """A site's grouped argument: (labels, TrialSpec, offsets) for the grouped trial GEMM (the labels keyed_labels',
+    the offsets in the same keys); for the fused kernel also the bound on the rows' keys (label_bound: 2 L + 1 for
+    number keys) and with TRIAL_GEMM blocked (or cublas) the labels next_rows of the output bond, in the same (first,
+    second) order as the output's rows, and with fill=False a last False: the energy step's output environment is then
+    left undefined outside its rows' sectors (no zero fill; mpo_contract, whose next step reads nothing else)."""
     rows = (n_first, n_second, spec, offsets)
     if not isinstance(spec, grouped_gemm.FusedSpec):
         return rows
     if TRIAL_GEMM not in BLOCKED:
-        return rows + (2 * n_sites + 1,)
-    return rows + (2 * n_sites + 1,) + tuple(next_rows) + (() if fill else (False,))
+        return rows + (int(bound),)
+    return rows + (int(bound),) + tuple(next_rows) + (() if fill else (False,))
 
 
 def _trial_gemm(X, matrices, entries, widths, grouped=None):
@@ -227,11 +292,14 @@ def _trial_gemm(X, matrices, entries, widths, grouped=None):
     n_second and the members' electron-number offsets (the MPO channels'; None: all 0, as for the szsz stacks)."""
     if grouped is None:
         return _trial_apply(X, matrices, entries, widths)
-    n_first, n_second, spec, offsets = grouped
+    n_first, n_second, spec, offsets = grouped[:4]
     if offsets is None:
         offsets = jnp.zeros(X.shape[0] // (n_first.shape[0] * n_second.shape[0]), jnp.int32)
     g = grouped_gemm.row_sectors(n_first, n_second, spec, offsets)
-    return grouped_gemm.grouped_trial_apply(X, g, spec, grouped_gemm.pack_blocks(matrices))  # vmapped: walkers pooled
+    packed = grouped_gemm.pack_blocks(matrices)
+    if len(grouped) > 4 and grouped[4]:  # TROT_PROP_GEMM=cublas: the products in cuBLAS (_prop_rows)
+        return grouped_gemm.cublas_grouped_apply(X, g, spec, packed)
+    return grouped_gemm.grouped_trial_apply(X, g, spec, packed)  # vmapped: walkers pooled
 
 
 # ============================================================================
@@ -310,9 +378,11 @@ def _backward_summed(R, T, A, Bs, site=None, grouped=None):
     Bb = jnp.broadcast_to(Bs.transpose(2, 0, 1, 3), (Da,) + Bs.shape[2:3] + Bs.shape[:2] + Bs.shape[3:])
     X = lax.dot_general(Bb, H, (((4,), (2,)), ((0, 1), (0, 1))))  # (a, n_alpha, b, n_beta, t')
     if grouped is not None:
-        n_a, n_b, sspec = grouped
+        n_a, n_b, sspec = grouped[:3]
         g = grouped_gemm.row_sectors(n_a, n_b, sspec)
         packed = grouped_gemm.pack_blocks([W.T for W in T[0]])  # each block (K, width): read along the output
+        if len(grouped) > 3 and grouped[3]:  # TROT_PROP_GEMM=cublas: the products in cuBLAS
+            return grouped_gemm.cublas_summed_apply(X, g, sspec, packed).reshape(Da, Db, -1)
         return grouped_gemm.summed_trial_apply(X, g, sspec, packed).reshape(Da, Db, -1)
     if site is None:
         X = X.transpose(0, 2, 3, 1, 4).reshape(Da * Db, -1)  # columns (p, t'), p = n_alpha + 2 n_beta
@@ -494,9 +564,9 @@ def _forward_mpo_gather(E, T, A, B, signs, gather, site=None, grouped=None):
     if _fused(grouped):  # the gather and the sign inside the kernel, written in the layout below
         n_a, n_b, fspec, offsets, n_groups = grouped[:5]
         offsets = jnp.zeros(Dw, jnp.int32) if offsets is None else offsets
-        offsets_out = grouped_gemm.channel_offsets(gather, offsets)  # the next bond's channels
+        offsets_out = grouped_gemm.channel_offsets(gather, offsets, fspec.alpha_stride)  # the next bond's channels
         blocked = len(grouped) > 5
-        Y = _fused_apply()(X, n_a, n_b, offsets, grouped_gemm.mpo_terms(gather), signs, fspec,
+        Y = _fused_apply(X.dtype)(X, n_a, n_b, offsets, grouped_gemm.mpo_terms(gather), signs, fspec,
                            grouped_gemm.pack_blocks(T[0]), n_groups=n_groups, layout="left",
                            offsets_out=offsets_out, fill=not blocked)
         if blocked:  # the walker GEMMs on label blocks too (grouped[7] False: no zero fill of the output)
@@ -569,31 +639,55 @@ def mpo_contract(alpha, beta, signs, trial, gathers, layout=None, labels=None):
     environment is the overlap's, and the finished-term channel. beta and signs as dense_converter(plan, signed=True)
     gives them. Walker-side gathers (WalkerMpoGather) run the sites with _forward_mpo_walker. labels: the walker's bond
     labels (dense_converter(plan, labelled=True)); with TROT_TRIAL_GEMM=grouped the trial GEMMs then skip the rows
-    that cannot be nonzero, each row (a, b, w) in its sector n_a + n_b + the channel's offset (grouped_gemm)."""
+    that cannot be nonzero, each row (a, b, w) in its sector n_a + n_b + the channel's offset (grouped_gemm; with pair
+    keys the sector of (n_a, n_b) plus the channel's (N_up, N_dn) offset)."""
+    E = mpo_environment(alpha, beta, signs, trial, gathers, layout, labels)
+    return E[0, 0, 0, 0], E[0, 0, 1, 0]
+
+
+def mpo_environment(alpha, beta, signs, trial, gathers, layout=None, labels=None):
+    """mpo_contract's last environment (Da, Db, Dw, 1): with walker channels whose last bonds hold several states (the
+    tangent conversion's two, dense_tangent_converter), the overlap and the MPO's term of every pair of them."""
     step = _forward_mpo_walker if isinstance(gathers[0], WalkerMpoGather) else _forward_mpo_gather
     specs = _grouped_specs(layout, labels, "forward") if step is _forward_mpo_gather else None
-    E, offsets = jnp.ones((1, 1, 1, 1)), jnp.zeros(1, jnp.int32)
+    # pair keys: the alpha labels times the stride, the channels' offsets in the same keys (keyed_labels)
+    labels, stride, bound = keyed_labels(labels, layout), getattr(layout, "stride", 1), label_bound(layout, len(alpha))
+    E, offsets = jnp.ones((1, 1, 1, 1), alpha[0].dtype), jnp.zeros(1, jnp.int32)  # the walkers' dtype
     for i, (A, B, s, T, G, site) in enumerate(zip(alpha, beta, signs, trial, gathers, _sites(layout, len(alpha)))):
         if specs is None:
             E = step(E, T, A, B, s, G, site)
         else:
             E = step(E, T, A, B, s, G, site, grouped=_site_rows(labels[0][i], labels[1][i], specs[i], offsets,
-                                                                len(alpha), (labels[0][i + 1], labels[1][i + 1]),
+                                                                bound, (labels[0][i + 1], labels[1][i + 1]),
                                                                 fill=i == len(alpha) - 1))  # the last one is read
-            offsets = grouped_gemm.channel_offsets(G, offsets)  # the channels of the next bond
-    return E[0, 0, 0, 0], E[0, 0, 1, 0]
+            offsets = grouped_gemm.channel_offsets(G, offsets, stride)  # the channels of the next bond
+    return E
 
 
-def mpo_trial_energy(mpo, trial):
-    """<T|H|T> / <T|T> of the dense trial tensors (Dl, 4, Dr) and the MPO's site tensors, on the device."""
+def mpo_trial_energy(mpo, trial, max_entries=2 ** 30):
+    """<T|H|T> / <T|T> of the dense trial tensors (Dl, 4, Dr) and the MPO's site tensors W[w, p, q, w'] (p the bra's
+    local state, q the ket's), on the device, one site at a time. A complex trial or MPO (Peierls phases) takes the
+    conjugate on the bra side; the result is the real part (H is Hermitian).
+    Each site's intermediates (w, u, p, t') and (u, t', q, w') are made for a slice of the bra's right bond t' at a
+    time, at most max_entries entries each (8 GiB in float64): whole, they were 18 GB at the 8x8's chi_T 4096 (MPO
+    bond 34), and that run's context died there (out of memory, jobs 7393556-58). The same sums per entry; up to
+    chi_T 2048 (5.7e8 entries) one slice, exactly the computation before."""
     E, N = jnp.ones((1, 1, 1)), jnp.ones((1, 1))
     for W, A in zip(mpo, trial):
         A, W = jnp.asarray(A), jnp.asarray(W)
-        S = jnp.tensordot(E, A, axes=([0], [0]))  # (w, u, p, t')
-        S = jnp.tensordot(S, W, axes=([0, 2], [0, 1]))  # (u, t', q, w')
-        E = jnp.tensordot(S, A, axes=([0, 2], [0, 1]))  # (t', w', u')
-        N = jnp.tensordot(jnp.tensordot(N, A, axes=([0], [0])), A, axes=([0, 1], [0, 1]))  # (t', u')
-    return float(E[0, 0, 0] / N[0, 0])
+        bra = jnp.conj(A) if jnp.iscomplexobj(A) else A
+        Dw, Du, Dt = E.shape[1], E.shape[2], bra.shape[2]
+        width = max(1, min(Dt, int(max_entries) // max(1, Dw * Du * bra.shape[1])))
+        parts = []
+        for start in range(0, Dt, width):  # the bra's right bond t' in slices
+            S = jnp.tensordot(E, bra[:, :, start:start + width], axes=([0], [0]))  # (w, u, p, t'_slice)
+            S = jnp.tensordot(S, W, axes=([0, 2], [0, 1]))  # (u, t'_slice, q, w')
+            parts.append(jnp.tensordot(S, A, axes=([0, 2], [0, 1])))  # (t'_slice, w', u')
+            del S
+        E = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)  # (t', w', u')
+        del parts
+        N = jnp.tensordot(jnp.tensordot(N, bra, axes=([0], [0])), A, axes=([0, 1], [0, 1]))  # (t', u')
+    return float(jnp.real(E[0, 0, 0] / N[0, 0]))
 
 
 def left_contract(alpha, dressed, trial, layout=None):
@@ -706,6 +800,51 @@ def szsz_contract(alpha, dressed, trial, layout=None, group=None):
 # GEMMs write.
 
 SZSZ_KERNEL = os.environ.get("TROT_SZSZ_KERNEL", "gemm")  # "gemm" (szsz_gemm) or "einsum" (szsz_contract)
+# TROT_SZSZ_FILL (default 0 since 2026-11-20; 1: the zero fills back): with the walker GEMMs on label blocks
+# (TROT_TRIAL_GEMM blocked or cublas) szsz_gemm's transfers leave their outputs undefined outside the rows' sectors
+# instead of zero-filling them (contract_left / contract_right with fill=False; the fills were 6.6% of a pair-key 8x8
+# measurement, up to 1 GiB per stack move, profile 7506482). The einsums that read environments or stacks whole mask
+# them to the rows' sectors (_sector_mask, a where: an unwritten entry, even NaN, never gets through); the transfers
+# read nothing else. The same values. Part of the 455 -> 330 s of job 7509621 (with TROT_CUBLAS_GROUPED and
+# TROT_FIELD_COMPACT; their shares: profiles 7509623 / 7509625).
+SZSZ_FILL = os.environ.get("TROT_SZSZ_FILL", "0") != "0"
+# TROT_SZSZ_BARRIER=1 (opt-in since 2026-11-20): szsz_gemm with an optimization barrier after every site step, so each
+# step's pair values are computed before the next step and its stack dies there. Without it, the 10x10 measurement
+# program (rotated chi_T 2048 trial, measurement bond 64, one walker per chunk) is 100.6 GiB, against 20.1 GiB
+# without szsz (jobs 7512865 / 7512864). Its scheduled HLO (XLA dump of 7512865) runs the pair reductions
+# "abmt,bat->m" and "abt,bamt->m" of every step at the end of their sweep. Each is fused with the concatenation of
+# that step's stack pieces, so the stacks of all steps are alive at once: ~sum_k k environments, quadratic in the
+# sites (64 MiB each at 10x10). The same values, summed in the same order.
+# With the barriers alone (jobs 7513575 / 7513576, 2026-11-20): 10x10 measurement 100.57 -> 73.08 GiB; 8x8 rotated
+# 27.92 -> 22.71 GiB, 683.7 s/block against 657.0 (+4%), energies identical. At the 10x10 peak (its buffer
+# assignment) 38 GiB were the copies of lax.map's zero output buffer: one per stack move of 2-3 groups, all scheduled
+# early in the sweep, before their steps ran, plus 5 GiB of the shared zeros. So with the flag _move_members maps
+# through _map_from_data, whose buffer is made from the step's own data.
+SZSZ_BARRIER = os.environ.get("TROT_SZSZ_BARRIER", "0") != "0"
+
+
+def column_keys(layout, bond) -> np.ndarray:
+    """(Dt,) int32: the sector key of each trial state of the bond in the environments' order (layout.sectors)."""
+    sectors = layout.sectors[bond]
+    if not sectors:
+        return np.zeros(0, np.int32)
+    return np.concatenate([np.full(stop - start, key, np.int32) for key, start, stop in sectors])
+
+
+def row_keys(labels, bond):
+    """(Da, Db) int32: the keys n_a stride + n_b of a walker's rows (a, b) on a bond, from keyed_labels' labels."""
+    return (jnp.round(labels[0][bond]).astype(jnp.int32)[:, None]
+            + jnp.round(labels[1][bond]).astype(jnp.int32)[None, :])
+
+
+def _sector_mask(x, labels, layout, bond, transposed=False):
+    """x (d1, d2, [members,] Dt) on a bond with rows (a, b) (transposed: (b, a)) zero outside each row's trial sector:
+    what a zero-filled environment holds, from one without the fill."""
+    key = row_keys(labels, bond)
+    keep = (key.T if transposed else key)[:, :, None] == jnp.asarray(column_keys(layout, bond))[None, None, :]
+    if x.ndim == 4:
+        keep = keep[:, :, None, :]
+    return jnp.where(keep, x, jnp.zeros((), x.dtype))
 SZ_WEIGHTS = np.stack([np.ones(4), engine.SZ_LOCAL, engine.SZ_LOCAL ** 2])  # on p: 1, S^z, (S^z)^2
 
 
@@ -722,11 +861,12 @@ def _left_transfer(E, T, A, B, signs, weights, site=None, grouped=None):
     if _fused(grouped):  # the weights and the sign inside the kernel, written in the layout below
         n_a, n_b, fspec, _, n_groups = grouped[:5]
         blocked = len(grouped) > 5
-        Y = _fused_apply()(X, n_a, n_b, None, grouped_gemm.weight_terms(k, weights), signs, fspec,
+        Y = _fused_apply(X.dtype)(X, n_a, n_b, None, grouped_gemm.weight_terms(k, weights), signs, fspec,
                            grouped_gemm.pack_blocks(T[0]), n_groups=n_groups, layout="left",
                            fill=not blocked)
-        if blocked:  # the walker GEMMs on label blocks too: (a', b', k W, t')
-            return grouped_gemm.contract_left(Y, A, B, n_a, n_b, *grouped[5:7], None, fspec)
+        if blocked:  # the walker GEMMs on label blocks too: (a', b', k W, t'); grouped[7] False: no zero fill
+            return grouped_gemm.contract_left(Y, A, B, n_a, n_b, *grouped[5:7], None, fspec,
+                                              fill=len(grouped) <= 7 or bool(grouped[7]))
         Y = Y.reshape(Da, 2, Db, 2, k, n_weights, -1)
     else:
         Z = X @ T[0] if site is None else _trial_gemm(X, T[0], site.forward, site.right_widths, grouped)
@@ -751,12 +891,13 @@ def _right_transfer(R, T, A, B, signs, weights, site=None, grouped=None):
     if _fused(grouped):  # the weights inside the kernel, written in the layout below (the sign goes on A below)
         n_bp, n_ap, fspec, _, n_groups = grouped[:5]
         blocked = len(grouped) > 5
-        V = _fused_apply()(X, n_bp, n_ap, None, grouped_gemm.weight_terms(k, weights), None, fspec,
+        V = _fused_apply(X.dtype)(X, n_bp, n_ap, None, grouped_gemm.weight_terms(k, weights), None, fspec,
                            grouped_gemm.pack_blocks(T[1]), n_groups=n_groups, layout="right",
                            fill=not blocked)
         if blocked:  # the walker GEMMs on label blocks too: (b, a, k W, t); next rows (n_b, n_a) of the left bond
             n_b, n_a = grouped[5:7]
-            return grouped_gemm.contract_right(V, A, B, signs, n_a, n_b, n_ap, n_bp, fspec)
+            return grouped_gemm.contract_right(V, A, B, signs, n_a, n_b, n_ap, n_bp, fspec,
+                                               fill=len(grouped) <= 7 or bool(grouped[7]))
         V = V.reshape(2, Dd, Dc, 2, k, n_weights, -1)
     else:
         U = X @ T[1] if site is None else _trial_gemm(X, T[1], site.backward, site.left_widths, grouped)
@@ -769,16 +910,30 @@ def _right_transfer(R, T, A, B, signs, weights, site=None, grouped=None):
     return out.reshape(out.shape[0], out.shape[1], k * n_weights, -1)
 
 
+def _map_from_data(f, xs):
+    """lax.map(f, xs) over axis 0, with an output buffer that cannot exist before xs does. lax.map writes into a zero
+    buffer that XLA shares among all maps of one shape (CSE) and copies once per map; in szsz_gemm XLA scheduled those
+    copies at the start of the sweep (SZSZ_BARRIER: 38 GiB of the 10x10 peak). Here the first item is mapped outside
+    the loop and broadcast into the buffer, and the loop writes the others (each entry once)."""
+    first = f(xs[0])
+    n = xs.shape[0]
+    if n == 1:
+        return first[None]
+    out = jnp.broadcast_to(first[None], (n,) + first.shape)
+    return lax.fori_loop(1, n, lambda i, buf: lax.dynamic_update_index_in_dim(buf, f(xs[i]), i, 0), out)
+
+
 def _move_members(stack, transfer, group):
     """transfer (plain, one weight) of a stack's members (axis 2), `group` at a time: a lax.map over the groups and the
-    remainder at once (it bounds the intermediates, ~4 environments per member, not the result)."""
+    remainder at once (it bounds the intermediates, ~4 environments per member, not the result). With
+    TROT_SZSZ_BARRIER=1 the map is _map_from_data's."""
     k = stack.shape[2]
     main = (k // group) * group
     parts = []
     if main:
         grouped = jnp.moveaxis(stack[:, :, :main].reshape(stack.shape[:2] + (main // group, group) + stack.shape[3:]),
                                2, 0)
-        moved = lax.map(transfer, grouped)  # (groups, d1, d2, group, t')
+        moved = (_map_from_data if SZSZ_BARRIER else lax.map)(transfer, grouped)  # (groups, d1, d2, group, t')
         parts.append(jnp.moveaxis(moved, 0, 2).reshape(moved.shape[1:3] + (main,) + moved.shape[4:]))
     if main < k:
         parts.append(transfer(stack[:, :, main:]))
@@ -797,37 +952,48 @@ def szsz_gemm(alpha, beta, signs, trial, layout=None, group=None, labels=None):
     keeps Lsz[k], the left environment at bond k + 1 with S^z on site k, for k >= m. A right sweep from the last site
     down to m moves the stack of right environments with S^z at sites j > k (pairs (k, j): <Lsz[k], stack>), opened
     with Rsz[k]; the pairs across m are the inner products of the two stacks. Every pair is the same contraction as in
-    szsz_contract, summed in another order. `group` stack members move at a time (default SZSZ_GROUP)."""
+    szsz_contract, summed in another order. `group` stack members move at a time (default SZSZ_GROUP). With
+    TROT_SZSZ_BARRIER=1 every site step ends in an optimization barrier, so at most one stack (and its move) is alive
+    at a time (SZSZ_BARRIER)."""
     group = max(int(SZSZ_GROUP if group is None else group), 1)
-    weights, plain = jnp.asarray(SZ_WEIGHTS), jnp.ones((1, 4))
+    dtype = alpha[0].dtype  # float64, or float32 with TROT_MEASURE_PRECISION: every seed below in it
+    weights, plain = jnp.asarray(SZ_WEIGHTS, dtype), jnp.ones((1, 4), dtype)
     n = len(alpha)
     middle = n // 2
     sites = _sites(layout, n)
     forward, backward = _grouped_specs(layout, labels, "forward"), _grouped_specs(layout, labels, "backward")
+    labels, bound = keyed_labels(labels, layout), label_bound(layout, n)  # pair keys: alpha labels times the stride
+    # TROT_SZSZ_FILL=0: the label-block transfers leave their outputs unfilled; what is read whole is masked
+    nofill = not SZSZ_FILL and forward is not None and backward is not None and TRIAL_GEMM in BLOCKED
 
     def rows(transfer, k):  # the grouped argument of site k: left rows (a, b, member), right rows (b', a', member)
         if transfer is _left_transfer:
-            return None if forward is None else _site_rows(labels[0][k], labels[1][k], forward[k], None, n,
-                                                           (labels[0][k + 1], labels[1][k + 1]))
-        return None if backward is None else _site_rows(labels[1][k + 1], labels[0][k + 1], backward[k], None, n,
-                                                        (labels[1][k], labels[0][k]))
+            return None if forward is None else _site_rows(labels[0][k], labels[1][k], forward[k], None, bound,
+                                                           (labels[0][k + 1], labels[1][k + 1]), fill=not nofill)
+        return None if backward is None else _site_rows(labels[1][k + 1], labels[0][k + 1], backward[k], None, bound,
+                                                        (labels[1][k], labels[0][k]), fill=not nofill)
 
-    R, Rsz, Rsz2 = jnp.ones((1, 1, 1, 1)), [None] * n, [None] * n
+    def whole(x, bond, transposed=False):  # an environment or stack read whole: its rows' sectors (nofill only)
+        return _sector_mask(x, labels, layout, bond, transposed) if nofill else x
+
+    step_barrier = lax.optimization_barrier if SZSZ_BARRIER else (lambda x: x)  # TROT_SZSZ_BARRIER: see SZSZ_BARRIER
+    R, Rsz, Rsz2 = jnp.ones((1, 1, 1, 1), dtype), [None] * n, [None] * n
     for k in range(n - 1, -1, -1):
         out = _right_transfer(R, trial[k], alpha[k], beta[k], signs[k], weights, sites[k],
                               rows(_right_transfer, k))  # (b, a, 3, t)
-        R, Rsz[k], Rsz2[k] = out[:, :, 0:1], out[:, :, 1:2], out[:, :, 2:3]
+        R, Rsz[k], Rsz2[k] = step_barrier((out[:, :, 0:1], out[:, :, 1:2], out[:, :, 2:3]))  # slices stored, out freed
     overlap = R[0, 0, 0, 0]
 
     def mover(transfer, k):
         return lambda S: transfer(S, trial[k], alpha[k], beta[k], signs[k], plain, sites[k], rows(transfer, k))
 
     upper, diagonal = jnp.zeros((n, n)), []
-    left, stack, Lsz = jnp.ones((1, 1, 1, 1)), None, {}  # stack: (a, b, k, t), S^z at sites 0..k-1, at bond k
+    left, stack, Lsz = jnp.ones((1, 1, 1, 1), dtype), None, {}  # stack: (a, b, k, t), S^z at sites 0..k-1, at bond k
     for k in range(n):
-        diagonal.append(jnp.einsum("abt,bat->", left[:, :, 0], Rsz2[k][:, :, 0]))
+        diagonal.append(jnp.einsum("abt,bat->", whole(left[:, :, 0], k), whole(Rsz2[k][:, :, 0], k, True)))
         if stack is not None and k < middle:
-            upper = upper.at[jnp.arange(k), k].set(jnp.einsum("abmt,bat->m", stack, Rsz[k][:, :, 0]))
+            upper = upper.at[jnp.arange(k), k].set(jnp.einsum("abmt,bat->m", whole(stack, k),
+                                                              whole(Rsz[k][:, :, 0], k, True)))
         out = _left_transfer(left, trial[k], alpha[k], beta[k], signs[k], weights[:2], sites[k],
                              rows(_left_transfer, k))  # (a, b, 2, t')
         left, opened = out[:, :, 0:1], out[:, :, 1:2]
@@ -836,17 +1002,26 @@ def szsz_gemm(alpha, beta, signs, trial, layout=None, group=None, labels=None):
                 (_move_members(stack, mover(_left_transfer, k), group), opened), axis=2)
         else:
             Lsz[k] = opened
+        # this step's diagonal and pair values before the next step reads left / stack: the old stack dies here
+        left, stack, Lsz, upper, diagonal = step_barrier((left, stack, Lsz, upper, diagonal))
     # As in szsz_contract: the right stack needs only stored environments, so the barrier keeps XLA from running it
     # alongside the left sweep (both sweeps' intermediates at once).
-    stack, Lsz, Rsz, upper, diagonal = lax.optimization_barrier((stack, Lsz, Rsz, upper, diagonal))
+    if SZSZ_BARRIER:  # only the Rsz[k] the right sweep reads (k >= middle): the left sweep's died with their steps
+        stack, Lsz, kept, upper, diagonal = lax.optimization_barrier((stack, Lsz, Rsz[middle:], upper, diagonal))
+        Rsz = [None] * middle + list(kept)
+    else:
+        stack, Lsz, Rsz, upper, diagonal = lax.optimization_barrier((stack, Lsz, Rsz, upper, diagonal))
     stack_right = None  # (b, a, k, t): S^z at sites k..n-1, ascending, at bond k
     for k in range(n - 1, middle - 1, -1):
         if stack_right is None:
             stack_right = Rsz[k]
             continue
-        upper = upper.at[k, jnp.arange(k + 1, n)].set(jnp.einsum("abt,bamt->m", Lsz[k][:, :, 0], stack_right))
+        upper = upper.at[k, jnp.arange(k + 1, n)].set(jnp.einsum("abt,bamt->m", whole(Lsz[k][:, :, 0], k + 1),
+                                                                 whole(stack_right, k + 1, True)))
         stack_right = jnp.concatenate((Rsz[k], _move_members(stack_right, mover(_right_transfer, k), group)), axis=2)
-    upper = upper.at[:middle, middle:].set(jnp.einsum("abit,bajt->ij", stack, stack_right))
+        stack_right, upper = step_barrier((stack_right, upper))  # as in the left sweep
+    upper = upper.at[:middle, middle:].set(jnp.einsum("abit,bajt->ij", whole(stack, middle),
+                                                      whole(stack_right, middle, True)))
     return (upper + upper.T + jnp.diag(jnp.stack(diagonal))) / overlap
 
 
@@ -865,8 +1040,11 @@ RIGHT_ENVS = os.environ.get("TROT_RIGHT_ENVS", "walker")
 # walker's rows in tiles of their own (a few dozen rows per sector). Grouped trial-first with the walkers' rows pooled
 # under vmap (grouped_gemm.grouped_trial_apply): 8.79 s (job 7388161). In the dense half step the trial GEMMs are 55% of
 # the kernel time, the eigh 17%, the rest XLA fusions (trace 7388162). The walker-first grouped step is not timed yet.
+# "cublas": grouped with the products in cuBLAS on the walkers' pooled rows (grouped_gemm.cublas_summed_apply for the
+# walker-first right environments, the operand gathered through its column map by the custom call TrotMappedProducts;
+# cublas_grouped_apply for the field sweep and the trial-first right environments). Written 2026-11-03, not timed.
 PROP_GEMM = os.environ.get("TROT_PROP_GEMM", "dense")
-PROP_GEMMS = ("dense", "grouped", "envs", "blocked")
+PROP_GEMMS = ("dense", "grouped", "envs", "blocked", "cublas")
 
 
 def _prop_mode(layout, labels):
@@ -883,13 +1061,14 @@ def _prop_specs(layout, labels, direction):
     return None if mode is None else grouped_gemm.layout_specs(layout, direction, fused=mode == "blocked")
 
 
-def _prop_rows(labels, spec, bond, other, n_sites):
-    """A propagation step's grouped argument: rows on `bond` (labels (alpha, beta)), the step's output on `other`:
-    (n_alpha, n_beta, TrialSpec, None) for the grouped trial GEMM, (n_alpha, n_beta, FusedSpec, n_alpha', n_beta',
-    2 L + 1) for the blocked step."""
+def _prop_rows(labels, spec, bond, other, bound, cublas=False):
+    """A propagation step's grouped argument: rows on `bond` (labels (alpha, beta), keyed_labels'), the step's output
+    on `other`: (n_alpha, n_beta, TrialSpec, None, cublas) for the grouped trial GEMM (cublas: its products in cuBLAS,
+    TROT_PROP_GEMM=cublas), (n_alpha, n_beta, FusedSpec, n_alpha', n_beta', bound) for the blocked step (bound:
+    label_bound, 2 L + 1 for number keys)."""
     if isinstance(spec, grouped_gemm.FusedSpec):
-        return labels[0][bond], labels[1][bond], spec, labels[0][other], labels[1][other], 2 * n_sites + 1
-    return labels[0][bond], labels[1][bond], spec, None
+        return labels[0][bond], labels[1][bond], spec, labels[0][other], labels[1][other], int(bound)
+    return labels[0][bond], labels[1][bond], spec, None, bool(cublas)
 
 
 def right_environments(alpha, dressed, trial, layout=None, labels=None):
@@ -898,21 +1077,24 @@ def right_environments(alpha, dressed, trial, layout=None, labels=None):
     and the physical index summed after the walker tensors (_backward). labels: the walker's bond labels; with
     TROT_PROP_GEMM=grouped or envs the trial GEMMs on the rows that can be nonzero: walker-first each row (a, b) through
     the left sector of n_a + n_b (summed_trial_apply), trial-first each row (a', b') through the right sector of
-    n_a' + n_b'; blocked: trial-first on label blocks."""
+    n_a' + n_b'; blocked: trial-first on label blocks. With pair keys (sector_layout) a row's sector is that of its
+    (n_a, n_b) itself (keyed_labels)."""
     if RIGHT_ENVS not in ("trial", "walker"):
         raise ValueError(f"TROT_RIGHT_ENVS must be 'trial' or 'walker', not {RIGHT_ENVS!r}")
     mode = _prop_mode(layout, labels)
+    cublas = mode == "cublas"
     summed = (grouped_gemm.layout_specs(layout, "summed")
-              if mode in ("grouped", "envs") and RIGHT_ENVS == "walker" else None)
+              if mode in ("grouped", "envs", "cublas") and RIGHT_ENVS == "walker" else None)
     specs = None if summed is not None else _prop_specs(layout, labels, "backward")
+    labels, bound = keyed_labels(labels, layout), label_bound(layout, len(alpha))
     right = [jnp.ones((1, 1, 1))]
     sites = _sites(layout, len(alpha))
     for k in range(len(alpha) - 1, -1, -1):
         A, Bs, T, site = alpha[k], dressed[k], trial[k], sites[k]
         if summed is not None:  # rows (a, b) on bond k
-            right.append(_backward_summed(right[-1], T, A, Bs, site, (labels[0][k], labels[1][k], summed[k])))
+            right.append(_backward_summed(right[-1], T, A, Bs, site, (labels[0][k], labels[1][k], summed[k], cublas)))
         elif specs is not None:
-            grouped = _prop_rows(labels, specs[k], k + 1, k, len(alpha))
+            grouped = _prop_rows(labels, specs[k], k + 1, k, bound, cublas)
             right.append(_backward(right[-1], T, A, Bs, site, grouped).sum(axis=2))
         elif RIGHT_ENVS == "walker":
             right.append(_backward_summed(right[-1], T, A, Bs, site))
@@ -921,34 +1103,138 @@ def right_environments(alpha, dressed, trial, layout=None, labels=None):
     return right[::-1]
 
 
+# TROT_FIELD_COMPACT (default 1 since 2026-11-20, with TROT_PROP_GEMM=cublas; 0: the dense sweep; part of the 455 ->
+# 330 s of job 7509621 with TROT_CUBLAS_GROUPED and TROT_SZSZ_FILL=0, energies identical): the field sweep's
+# environments with sector-relative columns. A walker row (a, b) of a left environment is nonzero only in the trial sector of its key
+# n_a stride + n_b, so it is stored from column 0 at the width of the bond's widest sector (W, 530 of 2048 on the 8x8 at
+# chi_T 2048 with pair keys, 1033 with number keys) instead of the bond's Dt columns. The walker tensors keep the
+# alignment: A[a, i, c] vanishes unless n_c = n_a + i and B[b, j, i, d] unless n_d = n_b + j, so every a (b) a row
+# (c, b) ((c, d)) sums over has the same target sector, at the same relative columns. The trial GEMM reads the
+# compact rows (start 0) and writes its products sector-relative (grouped_gemm.compact_grouped_apply), the right
+# environment is gathered to the same columns, and both walker einsums (28 of ~160 s of an 8x8 block's propagation,
+# profile 7505468) and the marginals run on W instead of Dt columns. The same products and sums, without the zeros.
+FIELD_COMPACT = os.environ.get("TROT_FIELD_COMPACT", "1") == "1"
+_COMPACT = {}  # id(layout) -> (layout, tables): a SectorLayout holds a dict, so it is not hashable
+
+
+class CompactSite(NamedTuple):
+    """A site of the compact field sweep: spec, the forward TrialSpec with sector-relative input columns (start 0,
+    in_cols w_in); columns, grouped_gemm.compact_columns of its forward entries; w_in, w_out the widest sectors of
+    its left and right bonds."""
+    spec: object
+    columns: np.ndarray
+    w_in: int
+    w_out: int
+
+
+def compact_tables(layout):
+    """(sites, bonds) of the compact field sweep, cached per layout: per site a CompactSite, per bond (lo, start,
+    width), the start and width of the sector of key lo + i in the environments' columns (width 0: no such sector)."""
+    cached = _COMPACT.get(id(layout))
+    if cached is not None and cached[0] is layout:
+        return cached[1]
+    widths = [max((stop - start for _, start, stop in sectors), default=1) for sectors in layout.sectors]
+    specs = grouped_gemm.layout_specs(layout, "forward")
+    sites = tuple(CompactSite(spec._replace(start=(0,) * len(spec.N), in_cols=int(widths[i])),
+                              grouped_gemm.compact_columns(site.forward, len(spec.N), int(widths[i + 1])),
+                              int(widths[i]), int(widths[i + 1]))
+                  for i, (site, spec) in enumerate(zip(layout.sites, specs)))
+    bonds = []
+    for sectors in layout.sectors:
+        keys = [key for key, _, _ in sectors] or [0]
+        lo, hi = min(keys), max(keys)
+        start, width = np.zeros(hi - lo + 1, np.int64), np.zeros(hi - lo + 1, np.int64)
+        for key, first, stop in sectors:
+            start[key - lo], width[key - lo] = first, stop - first
+        bonds.append((int(lo), start, width))
+    tables = (sites, tuple(bonds))
+    _COMPACT[id(layout)] = (layout, tables)
+    return tables
+
+
+def compact_rows(E, key, bond_table, w):
+    """E (Da, Db, Dt) gathered sector-relative: (Da, Db, w), row (a, b) its sector's columns of key[a, b] from 0,
+    zeros past the sector's width (and for a key with no sector)."""
+    lo, start, width = bond_table
+    index = key - lo
+    inside = (index >= 0) & (index < len(start))
+    index = jnp.clip(index, 0, len(start) - 1)
+    first = jnp.where(inside, jnp.asarray(start)[index], 0)
+    size = jnp.where(inside, jnp.asarray(width)[index], 0)
+    u = jnp.arange(w)
+    column = jnp.clip(first[:, :, None] + u, 0, E.shape[2] - 1)
+    return jnp.where(u < size[:, :, None], jnp.take_along_axis(E, column, axis=2), jnp.zeros((), E.dtype))
+
+
+def _field_sweep_compact(ca, cb, randoms, alpha, dressed, prefactor, right, overlap_in, labels, *, hs, diagonal,
+                         weight_floor, trial, layout):
+    """field_sweep with sector-relative environments (FIELD_COMPACT): labels keyed (keyed_labels). The same proposals,
+    fields, overlap, weight and nodes as the dense sweep, the sums over the trial bond taken over the rows' sectors."""
+    sites, bonds = compact_tables(layout)
+    left = jnp.ones((1, 1, 1))  # bond 0: one sector of width 1
+    overlap, log_weight = overlap_in, jnp.zeros(())
+    nodes = jnp.zeros((), jnp.int64)
+    fields = []
+    for site, (A, Bs, T, cs) in enumerate(zip(alpha, dressed, trial, sites)):
+        Da, Db = A.shape[0], Bs.shape[0]
+        g = grouped_gemm.row_sectors(labels[0][site], labels[1][site], cs.spec)
+        Z = grouped_gemm.compact_grouped_apply(left.reshape(Da * Db, cs.w_in), g, cs.spec,
+                                               grouped_gemm.pack_blocks(T[0]), cs.columns)
+        Z = Z.reshape(Da, Db, 2, 2, cs.w_out)  # (a, b, n_beta, n_alpha, u), p = n_alpha + 2 n_beta
+        H = jnp.einsum("abjiu,aic->cbjiu", Z, A)
+        Y = jnp.einsum("cbjiu,bjid->cdjiu", H, Bs)
+        Y = Y.reshape(Y.shape[0], Y.shape[1], 4, cs.w_out)  # (c, d, p, u)
+        R = compact_rows(right[site + 1], row_keys(labels, site + 1), bonds[site + 1], cs.w_out)
+        marginal = jnp.einsum("cdpu,cdu->p", Y, R)
+        site_diagonal = diagonal[site] if hs.ndim == 3 else diagonal
+        proposed = prefactor * (site_diagonal @ marginal)
+        ratios = engine.constrain_ratio(proposed / overlap, weight_floor)
+        nodes += jnp.sum(ratios <= 0.0, dtype=jnp.int64)
+        field, norm = engine.sample_hs_field(ratios[0], ratios[1], randoms[site])
+        overlap = proposed[field]
+        log_weight += jnp.log(norm)
+        fields.append(field)
+        left = jnp.einsum("p,cdpu->cdu", site_diagonal[field], Y)
+    ca, cb = engine.apply_fields(ca, cb, hs, jnp.stack(fields))
+    return ca, cb, overlap, jnp.exp(log_weight), nodes
+
+
 def field_sweep(ca, cb, randoms, alpha, dressed, prefactor, right, overlap_in, labels=None, *, hs, weight_floor, trial,
                 layout=None):
     """The diagonal HS sweep of one walker (engine.field_sweep) on dense environments: at each site the four physical
     marginals give both field proposals, one field is sampled, and the left environment absorbs the chosen diagonal
     factor. labels: the walker's bond labels, for the grouped trial GEMMs of TROT_PROP_GEMM=grouped or blocked (envs
-    keeps the sweep dense)."""
-    diagonal = jnp.stack((jnp.ones(2), hs[:, 0], hs[:, 1], hs[:, 0] * hs[:, 1]), axis=1)
-    specs = None if _prop_mode(layout, labels) == "envs" else _prop_specs(layout, labels, "forward")
+    keeps the sweep dense); with TROT_PROP_GEMM=cublas and TROT_FIELD_COMPACT=1 the environments sector-relative
+    (_field_sweep_compact)."""
+    engine.check_hs_walkers(hs, ca)
+    diagonal = engine.hs_diagonal(hs)  # (2, 4) or (L, 2, 4), including the charge-field scalar
+    mode = _prop_mode(layout, labels)
+    if FIELD_COMPACT and mode == "cublas":
+        return _field_sweep_compact(ca, cb, randoms, alpha, dressed, prefactor, right, overlap_in,
+                                    keyed_labels(labels, layout), hs=hs, diagonal=diagonal,
+                                    weight_floor=weight_floor, trial=trial, layout=layout)
+    specs = None if mode == "envs" else _prop_specs(layout, labels, "forward")
+    labels, bound = keyed_labels(labels, layout), label_bound(layout, len(alpha))
     left = jnp.ones((1, 1, 1))
     overlap, log_weight = overlap_in, jnp.zeros(())
     nodes = jnp.zeros((), jnp.int64)
     fields = []
     for site, (A, Bs, T, sl) in enumerate(zip(alpha, dressed, trial, _sites(layout, len(alpha)))):
-        grouped = None if specs is None else _prop_rows(labels, specs[site], site, site + 1, len(alpha))
+        grouped = None if specs is None else _prop_rows(labels, specs[site], site, site + 1, bound,
+                                                        mode == "cublas")
         Y = _forward(left, T, A, Bs, sl, grouped)  # (a', b', p, t')
         marginal = jnp.einsum("cdpt,cdt->p", Y, right[site + 1])
-        proposed = prefactor * (diagonal @ marginal)
+        site_diagonal = diagonal[site] if hs.ndim == 3 else diagonal
+        proposed = prefactor * (site_diagonal @ marginal)
         ratios = engine.constrain_ratio(proposed / overlap, weight_floor)
         nodes += jnp.sum(ratios <= 0.0, dtype=jnp.int64)
-        probabilities = 0.5 * ratios
-        norm = probabilities.sum() + 1.0e-13
-        field = jnp.where(randoms[site] < probabilities[0] / norm, 0, 1)
+        field, norm = engine.sample_hs_field(ratios[0], ratios[1], randoms[site])
         overlap = proposed[field]
         log_weight += jnp.log(norm)
         fields.append(field)
-        left = jnp.einsum("p,cdpt->cdt", diagonal[field], Y)
-    fields = jnp.stack(fields)
-    return ca * hs[fields, 0][:, None], cb * hs[fields, 1][:, None], overlap, jnp.exp(log_weight), nodes
+        left = jnp.einsum("p,cdpt->cdt", site_diagonal[field], Y)
+    ca, cb = engine.apply_fields(ca, cb, hs, jnp.stack(fields))
+    return ca, cb, overlap, jnp.exp(log_weight), nodes
 
 
 # ============================================================================
@@ -965,13 +1251,7 @@ def dense_converter(plan, signed=False, labelled=False):
     key = "dense_converter_labelled" if labelled else "dense_converter_signed" if signed else "dense_converter"
     convert = plan.caches.get(key)
     if convert is None:
-        converters = plan.caches.get("dense_channel_converters")
-        if converters is None:
-            spec = plan.dense
-            converters = tuple(make_dense_converter(p, spec.chi, spec.move, cans_lo=spec.cans_lo,
-                                                    gram_floor=spec.gram_floor, charge_gap=spec.gap(), eigh=spec.eigh,
-                                                    snap=spec.snap) for p in plan.orbital_plans)
-            plan.caches["dense_channel_converters"] = converters
+        converters = _channel_converters(plan)
 
         def convert(qa, qb):
             alpha, alpha_charges, ga = converters[0].convert(qa)
@@ -982,6 +1262,119 @@ def dense_converter(plan, signed=False, labelled=False):
             if signed:
                 return alpha, beta, signs, ga * gb
             return alpha, [_dressed(B, s) for B, s in zip(beta, signs)], ga * gb
+
+        plan.caches[key] = convert
+    return convert
+
+
+# "" (default): the plan's own gates and moves; "sector" or "sector_exact": every gram gate and move of a dense plan
+# replaced by the sector-blocked SVD (trot.gmps.sector_svd), for the propagation's and the measurement's conversions alike
+DENSE_FACTOR = os.environ.get("TROT_DENSE_FACTOR", "").strip()
+if DENSE_FACTOR not in ("", "sector", "sector_exact"):
+    raise ValueError(f"TROT_DENSE_FACTOR must be '', 'sector' or 'sector_exact', got {DENSE_FACTOR!r}")
+# TROT_DENSE_BLOCK / TROT_DENSE_BLOCK_SOLVER: the sector blocks' side and solver for every dense plan (0 / "": the spec's);
+# blocks above 32 run sector_svd.jacobi_svd on GPUs (cuSOLVER batches only up to 32)
+DENSE_BLOCK = int(os.environ.get("TROT_DENSE_BLOCK", 0))
+DENSE_BLOCK_SOLVER = os.environ.get("TROT_DENSE_BLOCK_SOLVER", "").strip()
+
+
+def _channel_converters(plan):
+    """The DenseConverter of each channel of a dense walker plan, made once and cached on the plan."""
+    converters = plan.caches.get("dense_channel_converters")
+    if converters is None:
+        spec = plan.dense
+        gate, move = spec.gate, spec.move
+        if DENSE_FACTOR:  # TROT_DENSE_FACTOR: the gram gates and moves replaced, in the propagation and the measurement
+            gate = DENSE_FACTOR if gate == "gram" else gate
+            move = DENSE_FACTOR if move == "gram" else move
+        converters = tuple(make_dense_converter(p, spec.chi, move, cans_lo=spec.cans_lo,
+                                                gram_floor=spec.gram_floor, charge_gap=spec.gap(), eigh=spec.eigh,
+                                                snap=spec.snap, gate=gate, block=DENSE_BLOCK or spec.block,
+                                                window=spec.window,
+                                                block_solver=DENSE_BLOCK_SOLVER or spec.block_solver,
+                                                spill=spec.spill)
+                           for p in plan.orbital_plans)
+        plan.caches["dense_channel_converters"] = converters
+    return converters
+
+
+def dense_tangent_converter(plan):
+    """convert(qa, qb, xa, xb, weight) of a dense walker plan for one orthonormal walker and directions x orthogonal to
+    it: (alpha, beta, signs, labels, gauge, scales), the channels' tangent conversions (DenseConverter.tangent) as
+    dense_converter(plan, labelled=True) gives a walker, each channel's last bond holding the walker and its
+    derivative; scales (2,) the channels' scales. mpo_environment of them has the overlap at [0, 0], scale_a times the
+    alpha derivative's at [1, 0], scale_b times the beta one's at [0, 1]. Cached on the plan."""
+    key = "dense_tangent_converter"
+    convert = plan.caches.get(key)
+    if convert is None:
+        converters = _channel_converters(plan)
+
+        def convert(qa, qb, xa, xb, weight=1.0):
+            alpha, alpha_charges, ga, sa = converters[0].tangent(qa, xa, weight)
+            beta, charges, gb, sb = converters[1].tangent(qb, xb, weight)
+            signs = [_parity_signs(q) for q in charges[:-1]]  # the labels left of each site
+            return alpha, beta, signs, (list(alpha_charges), list(charges)), ga * gb, jnp.stack([sa, sb])
+
+        plan.caches[key] = convert
+    return convert
+
+
+def dense_study_converter(plan, window=0, frozen=False, tie=0.0):
+    """convert(qa, qb, counts=None) of a dense walker plan for one orthonormal walker, as dense_converter(plan,
+    labelled=True), plus (the FD study and the frozen FD energy, fd_energy): (alpha, beta, signs, gauge, labels,
+    spectra, counts) with
+      spectra  per channel the Schmidt spectrum of every gate around its cut (DenseConverter.convert(spectrum=window),
+               window states either side; empty dicts with window 0);
+      counts   frozen: per channel (gates, charges) the kept states per charge at every gate (the frozen choice,
+               dense_conversion._choose): chosen by the walker itself (its K largest, minus near-ties inside a charge
+               within relative gap tie) with counts None, the given ones imposed otherwise; not frozen: None.
+    Gram or jw gates for frozen. Cached on the plan per setting."""
+    key = f"dense_study_converter_{int(window)}_{bool(frozen)}_{float(tie)!r}"
+    convert = plan.caches.get(key)
+    if convert is None:
+        converters = _channel_converters(plan)
+
+        def convert(qa, qb, counts=None):
+            outs = []
+            for c, q in enumerate((qa, qb)):
+                options = dict(spectrum=window)
+                if frozen:
+                    options.update(counts=None if counts is None else counts[c], tie=float(tie))
+                outs.append(converters[c].convert(q, **options))
+            (alpha, alpha_charges, ga), (beta, charges, gb) = outs[0][:3], outs[1][:3]
+            signs = [_parity_signs(q) for q in charges[:-1]]  # the labels left of each site
+            spectra = (outs[0][3], outs[1][3]) if window else ({}, {})
+            chosen = (outs[0][-1], outs[1][-1]) if frozen else None
+            return alpha, beta, signs, ga * gb, (list(alpha_charges), list(charges)), spectra, chosen
+
+        plan.caches[key] = convert
+    return convert
+
+
+def dense_excitation_converter(plan):
+    """convert(qa, qb) of a dense walker plan for one walker's orthonormal determinants per channel, qa (1 + Na, L, Na)
+    and qb (1 + Nb, L, Nb), the walker's own first: every determinant converted once by its channel's converter (its
+    own truncation), then paired as (walker, walker), (alpha m, walker beta) for m = 1..Na and (walker alpha, beta m)
+    for m = 1..Nb. Returns (alpha, beta, signs, gauge, labels) as dense_converter(plan, labelled=True) gives a walker,
+    every leaf with a leading axis of the 1 + Na + Nb pairs: the excitation energy's overlaps
+    (fd_energy.make_excitation_energy). Cached on the plan."""
+    key = "dense_excitation_converter"
+    convert = plan.caches.get(key)
+    if convert is None:
+        converters = _channel_converters(plan)
+
+        def pair(alpha, alpha_charges, ga, beta, charges, gb):
+            signs = [_parity_signs(q) for q in charges[:-1]]  # the labels left of each site
+            return alpha, beta, signs, ga * gb, (list(alpha_charges), list(charges))
+
+        def convert(qa, qb):
+            na, nb = qa.shape[0] - 1, qb.shape[0] - 1
+            ia = np.concatenate([np.arange(na + 1), np.zeros(nb, dtype=int)])  # each pair's alpha determinant
+            ib = np.concatenate([np.zeros(na + 1, dtype=int), np.arange(1, nb + 1)])
+            take = lambda tree, index: jax.tree_util.tree_map(lambda x: x[index], tree)
+            alpha = take(jax.vmap(converters[0].convert)(qa), ia)
+            beta = take(jax.vmap(converters[1].convert)(qb), ib)
+            return jax.vmap(pair)(*alpha, *beta)
 
         plan.caches[key] = convert
     return convert
@@ -1020,6 +1413,11 @@ def make_dense_kernels(plan, overlap_plan: engine.DensePlan | None = None, energ
         alpha, dressed, labels, right, gauge = jax.vmap(one)(qa, qb)
         prefactor = da * db * gauge
         now = prefactor * right[0][:, 0, 0, 0]
+        return fields(ca, cb, randoms, (alpha, dressed, labels), prefactor, right, now, sweep, data, weight_floor)
+
+    def fields(ca, cb, randoms, converted, prefactor, right, now, sweep, data, weight_floor):
+        """step_batch's end: with sweep the HS field sweep, without it the walkers as they are."""
+        alpha, dressed, labels = converted
 
         def with_fields():
             sweep_one = partial(field_sweep, hs=data.hs, weight_floor=weight_floor, trial=data.trial, layout=layout)
@@ -1034,16 +1432,41 @@ def make_dense_kernels(plan, overlap_plan: engine.DensePlan | None = None, energ
             ca2, cb2, after, factor, nodes = lax.cond(sweep, with_fields, without)
         return ca2, cb2, now, after, factor, nodes
 
-    def local_energy(alpha, beta, signs, data, labels=None):
-        """One converted walker's <T|H|W>/<T|W>: one sweep through the MPO's gathers (the trial GEMMs grouped with
-        TROT_TRIAL_GEMM=grouped), or with its site tensors (TROT_MPO_KERNEL=einsum) the einsum numerator over
-        left_contract."""
+    def convert_batch(ca, cb):
+        """step_batch's conversion alone, for all walkers at once (engine.make_half_step with TROT_CONVERT_ONCE=1 and
+        walker chunks): the converted walkers (alpha tensors, dressed beta tensors, bond labels) and the prefactor
+        det(R_a) det(R_b) gauge. As the sector engine's: each walker's conversion does not depend on the batch, so the
+        values are step_batch's; the converted walkers of all of them are held at once (at walker bond 16 on the 8x8
+        ~1 MB each), the right environments still in chunks."""
+        qa, da = batch_qr(ca)
+        qb, db = batch_qr(cb)
+
+        def one(qa1, qb1):
+            alpha, beta, signs, gauge, labels = labelled(qa1, qb1)
+            return (alpha, [_dressed(B, s) for B, s in zip(beta, signs)], labels), gauge
+        converted, gauge = jax.vmap(one)(qa, qb)
+        return converted, da * db * gauge
+
+    def sweep_batch(ca, cb, randoms, converted, prefactor, sweep, data, weight_floor):
+        """step_batch after convert_batch, for a chunk of walkers: right environments, the overlap, the fields."""
+        alpha, dressed, labels = converted
+        right = jax.vmap(lambda a, d, n: right_environments(a, d, data.trial, layout, n))(alpha, dressed, labels)
+        now = prefactor * right[0][:, 0, 0, 0]
+        return fields(ca, cb, randoms, converted, prefactor, right, now, sweep, data, weight_floor)
+
+    def energy_and_overlap(alpha, beta, signs, data, labels=None):
+        """One converted walker's <T|H|W>/<T|W> and <T|W> (without det R and the gauge): one sweep through the MPO's
+        gathers (the trial GEMMs grouped with TROT_TRIAL_GEMM=grouped), or with its site tensors
+        (TROT_MPO_KERNEL=einsum) the einsum numerator over left_contract."""
         if is_mpo_gather(data.htrial[0]):
             overlap, numerator = mpo_contract(alpha, beta, signs, data.trial, data.htrial, layout, labels)
-            return numerator / overlap
+            return numerator / overlap, overlap
         dressed = [_dressed(B, s) for B, s in zip(beta, signs)]
-        return (mpo_numerator(alpha, dressed, data.trial, data.htrial, layout)
-                / left_contract(alpha, dressed, data.trial, layout))
+        overlap = left_contract(alpha, dressed, data.trial, layout)
+        return mpo_numerator(alpha, dressed, data.trial, data.htrial, layout) / overlap, overlap
+
+    def local_energy(alpha, beta, signs, data, labels=None):
+        return energy_and_overlap(alpha, beta, signs, data, labels)[0]
 
     def probe(ca, cb, data):
         qa, da = qr_with_det(ca)
@@ -1062,7 +1485,7 @@ def make_dense_kernels(plan, overlap_plan: engine.DensePlan | None = None, energ
                          "plan) or energy_kernel='mpo'")
 
     if energy is None:
-        energies = energy_one = no_energy
+        energies = energy_one = energies_overlaps = no_energy
     else:
         def energies(ca, cb, data):
             qa, _ = batch_qr(ca)
@@ -1073,6 +1496,18 @@ def make_dense_kernels(plan, overlap_plan: engine.DensePlan | None = None, energ
                 return local_energy(alpha, beta, signs, data, labels)
             return jax.vmap(one)(qa, qb)
 
+        def energies_overlaps(ca, cb, data):
+            """energies and the overlaps (as overlaps computes them) from the same conversion."""
+            qa, da = batch_qr(ca)
+            qb, db = batch_qr(cb)
+
+            def one(qa1, qb1):
+                alpha, beta, signs, gauge, labels = labelled(qa1, qb1)
+                e, overlap = energy_and_overlap(alpha, beta, signs, data, labels)
+                return e, gauge * overlap
+            e, overlap = jax.vmap(one)(qa, qb)
+            return e, da * db * overlap
+
         def energy_one(ca, cb, data):
             qa, _ = qr_with_det(ca)
             qb, _ = qr_with_det(cb)
@@ -1080,4 +1515,5 @@ def make_dense_kernels(plan, overlap_plan: engine.DensePlan | None = None, energ
             return local_energy(alpha, beta, signs, data, labels)
 
     return engine.Kernels(None, overlap_plan, None, energy, batch_qr, overlaps, energies, step_batch, probe,
-                          overlap_one, energy_one, jax.jit(probe))
+                          overlap_one, energy_one, jax.jit(probe), convert_batch=convert_batch,
+                          sweep_batch=sweep_batch, energies_overlaps=energies_overlaps)

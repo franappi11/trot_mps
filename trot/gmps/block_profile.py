@@ -817,6 +817,30 @@ def synthesize_record(path, every, window, block):
     return record
 
 
+def complete_record(path, every, window):
+    """Add to windows.json the window folders with a trace that it does not list, at their nominal slots (the record's
+    --profile-at times or k * every, of the record's window length): a run that crashed stopping a window exports the
+    window's trace and dies before recording it (7505468 lost w001, 7505469 w000: cuSolver / CUDA graph launch errors
+    when the profiler stopped). Returns the folders added."""
+    path = Path(path)
+    record = json.loads((path / WINDOWS_FILE).read_text())
+    listed = {w["dir"] for w in record.get("windows", [])}
+    dirs = sorted(p.name for p in path.glob("w[0-9][0-9][0-9]")
+                  if p.name not in listed and any(p.rglob("*.trace.json.gz")))
+    if not dirs:
+        return []
+    every, window, at = record.get("every") or every, record.get("window") or window, record.get("at")
+    for d in dirs:
+        k = int(d[1:])
+        start = float(at[k]) if at and k < len(at) else k * every
+        record.setdefault("windows", []).append(dict(k=k, dir=d, start=start, stop=start + window))
+    record["windows"].sort(key=lambda w: w["k"])
+    note = f"{', '.join(dirs)} added from the window folders (nominal times)"
+    record["error"] = f"{record['error']}; {note}" if record.get("error") else note
+    (path / WINDOWS_FILE).write_text(json.dumps(record, indent=1) + "\n")
+    return dirs
+
+
 def _varint(buf, i):
     shift = result = 0
     while True:
@@ -920,6 +944,9 @@ def main(argv=None):
     if not (args.path / WINDOWS_FILE).exists():
         synthesize_record(args.path, args.every, args.window, args.block)
         print(f"wrote {args.path / WINDOWS_FILE} from the window folders (nominal times)", flush=True)
+    elif added := complete_record(args.path, args.every, args.window):
+        print(f"{args.path / WINDOWS_FILE}: added {', '.join(added)}, traced but not recorded (the run crashed stopping "
+              f"the window), at nominal times", flush=True)
     if args.hlo_from_xplane and not (args.path / HLO_FILE).exists():
         for xplane in sorted(args.path.glob("w*/plugins/profile/*/*.xplane.pb"), key=lambda p: -p.stat().st_size):
             try:

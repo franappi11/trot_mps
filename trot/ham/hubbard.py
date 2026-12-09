@@ -11,10 +11,16 @@ from jax import tree_util
 @dataclass(frozen=True)
 class HamHubbard:
     """
-    Hubbard Hamiltonian data.
+    Hubbard Hamiltonian data: H = sum_s sum_ij h1_s[i, j] c+_is c_js + sum_i u_i n_i,up n_i,dn.
 
-    h1: one body term  ((norb, norb))
-    u: on site interaction
+    h1: one body term, (norb, norb) for both spins or (2, norb, norb) per spin (h1[0] up, h1[1] down, e.g. a
+      threaded spin flux); real symmetric or complex Hermitian (Peierls phases: h1[i, j] is the amplitude of
+      c+_i c_j, see triangular_flux_cylinder)
+    u: on site interaction, a scalar or (norb,) per site (e.g. the U ramp of a DMRG-style scan)
+
+    CPMC and MPS-CPMC (trot.prop.cpmc, trot.prop.mps_cpmc) support all of these; the spin (magnetic) HS decomposition
+    keeps the auxiliary fields real, and a complex h1 turns the sign problem into a phase problem, handled by the
+    phaseless constraint (trot.gmps.engine.constrain_ratio).
     """
 
     h1: jax.Array
@@ -64,3 +70,34 @@ def square_hopping_matrix(Lx, Ly, hopping, boundary_x="open", boundary_y="open")
         h1[i, j] -= sign * hopping
         h1[j, i] -= sign * hopping
     return h1
+
+
+
+# ---------------------------------------------------------------------------------------------
+# Spin-dependent one-body matrices, site-dependent U, Peierls phases (trot.ham.flux_lattices, NumPy only)
+# ---------------------------------------------------------------------------------------------
+
+from trot.ham.flux_lattices import (  # noqa: E402,F401  (re-exported)
+    SQRT3,
+    check_h1,
+    cylinder_index,
+    cylinder_u_ramp,
+    ring_holonomy,
+    ring_translation,
+    site_u,
+    triangle_fluxes,
+    triangular_cylinder_bonds,
+    triangular_cylinder_triangles,
+    triangular_flux_cylinder,
+)
+
+
+def spin_h1(h1):
+    """(h1_up, h1_dn) of a (norb, norb) or (2, norb, norb) one-body matrix (NumPy or JAX arrays, not copied)."""
+    if h1.ndim == 3:
+        return h1[0], h1[1]
+    return h1, h1
+
+
+def is_complex_hamiltonian(ham_data) -> bool:
+    return bool(np.iscomplexobj(ham_data.h1))

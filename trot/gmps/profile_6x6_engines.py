@@ -18,7 +18,35 @@ engine (prepare_mps_cpmc with recompute_overlaps). For each engine it compiles a
   fused@k      (--stages fused; a dense plan with the MPO energy) energy and szsz as the block measures them,
                trot.meas.mps.FusedMeasurement.chunked: one conversion per walker for both, with
                TROT_MEASURE_CONVERT_CHUNK first in chunks of that many walkers.
-  charges      (--stages charges; dense) no timing: the bond labels of the measured walkers under the propagation and
+  fd_<conv>@k  (--stages fd; a dense plan with the MPO energy) the finite-difference local energy (trot.gmps.fd_energy:
+               the one-body part from the overlaps of exp(+-e h1) W, the U term from the interaction-only MPO of bond
+               2) with each converter of --fd-converters (fd_energy.CONVERTERS: production, the measurement plan's
+               gram gates and moves; qr; exact, jw gates and moves; svd, the notebook's), in chunks of k walkers
+               (--fd-chunks), next to classical_<conv>@k: the classical MPO energy of the same converted walkers through
+               the production path's structure (convert first, then mpo_contract; fd_energy.ClassicalEnergy), in the
+               same chunks, so the times compare fairly. Walker by walker against it (the FD error alone), for each FD
+               step of --fd-eps-scan, and with --fd-reference-chi against the exact converter's FD energy at that bond
+               on the first --fd-check-walkers (the accuracy reference). --reference-bonds: the classical energy through
+               the hopping groups' MPOs (bond 6 each, fd_energy.make_split_energy) at larger walker bonds, with the
+               discarded weight, converging to the exact local energy; --reference-fd-bonds: the FD energy at those
+               bonds, per conversion of --reference-converters, at --fd-eps and each step of --fd-eps-scan.
+               --distinct-walkers drops the population's copies first. plot_fd_energy.py plots the saved values.
+  tangent_w<w>@k (--stages fd with --tangent-weights) the tangent local energy (fd_energy.make_tangent_energy: the
+               walker's single excitations converted together with it, every truncation keeping the pair's largest
+               Schmidt states, the derivative at weight w; one 2-channel sweep), timed in the chunks of
+               classical_production@k, against it walker by walker; with --reference-bonds also at
+               --reference-tangent-bonds against the reference.
+  excitation@k (--stages fd with --excitation-energy) the excitation local energy (fd_energy.make_excitation_energy:
+               the one-body action as at most N single-excitation determinants per channel, each converted on its own;
+               1 + Na + Nb 2-channel sweeps per walker), timed and compared as tangent_w<w>@k; with --reference-bonds
+               also at --reference-excitation-bonds against the reference.
+  fd study     (--stages fd with --fd-study; no timing) why a few walkers' FD energies are far worse than the
+               median's (fd_study): each walker's truncated overlap on a grid of steps with every gate's Schmidt
+               spectrum around its cut, the kept-set switches within each FD window and the jumps they make, against
+               the saved reference values of an earlier run (--study-reference); then the same with the frozen choice
+               (each walker's kept states per charge imposed at every step, --study-freeze-ties), the FD errors at
+               --study-steps (1e-2, 1e-3) side by side. plot_fd_energy.py --study plots it.
+  charges     (--stages charges; dense) no timing: the bond labels of the measured walkers under the propagation and
                the measurement plans, and the share of the trial GEMMs' multiply-adds whose environment rows can be
                nonzero (charge_report): what a layout packed by the walkers' electron numbers would skip, and what
                static packed layouts (per label, per sector, walkers stacked per sector) would still pay.
@@ -64,6 +92,8 @@ configure_once()  # float64
 import argparse
 import json
 import os
+import re
+import resource
 import time
 from contextlib import contextmanager
 from functools import partial
@@ -75,9 +105,9 @@ import numpy as np
 from jax import lax
 
 from trot.core.system import System
-from trot.gmps import dense_engine, driver, engine
+from trot.gmps import dense_engine, driver, engine, fd_energy
 from trot.gmps.bench_mps_cpmc import compile_timed, is_oom, profile_call, timed
-from trot.gmps.ex_6x6_doped_diag import TRIALS, U, hubbard_h1, load_trial
+from trot.gmps.ex_6x6_doped_diag import TRIALS, U, default_rotation, hubbard_h1, load_trial
 from trot.ham.hubbard import HamHubbard
 from trot.meas.mps import BATCHED_OBSERVABLES, fused_measurement, hubbard_mpo_from_h1
 from trot.prop.types import PropState, QmcParamsMps
@@ -145,10 +175,20 @@ def device_gb(tree):
     return sum(int(x.nbytes) for x in jax.tree_util.tree_leaves(tree) if hasattr(x, "nbytes")) / 2 ** 30
 
 
-def saved_state(path, n):
-    """A PropState of the first n saved walkers (equal weights; overlaps recomputed by prepare_mps_cpmc)."""
+def saved_state(path, n, distinct=False):
+    """A PropState of the first n saved walkers (equal weights; overlaps recomputed by prepare_mps_cpmc): the up / dn
+    of the MPS-CPMC runs' walkers_block files, or walkers_0 / walkers_1 of a saved trot PropState (the doped 4x4's
+    uhf_4x4_doped_U8/walkers_*.npz). distinct: repeated walkers (population control's copies) dropped first, the first
+    copy kept in the file's order."""
     with np.load(path) as data:
-        up, dn = np.asarray(data["up"])[:n], np.asarray(data["dn"])[:n]
+        keys = ("up", "dn") if "up" in data.files else ("walkers_0", "walkers_1")
+        up, dn = (np.real(np.asarray(data[k])) for k in keys)
+    if distinct:
+        flat = np.concatenate([up.reshape(len(up), -1), dn.reshape(len(dn), -1)], axis=1)
+        first = np.sort(np.unique(flat, axis=0, return_index=True)[1])
+        print(f"saved walkers: {len(first)} distinct of {len(up)}", flush=True)
+        up, dn = up[first], dn[first]
+    up, dn = up[:n], dn[:n]
     n = len(up)
     return PropState(walkers=(jnp.asarray(up), jnp.asarray(dn)), weights=jnp.ones(n), overlaps=jnp.ones(n),
                      rng_key=jax.random.PRNGKey(0), pop_control_ene_shift=jnp.asarray(-22.8),
@@ -676,9 +716,599 @@ def grouped_bench(measure, m_data, qa, qb, args):
         E_overlap = dense_engine._forward(E_overlap, T[i], alpha[i], dressed[i], site).sum(axis=2)
 
 
+def energy_deltas(label, got, want, ok=None):
+    """How far the walkers' energies `got` are from `want`: the largest and the median |difference|, the mean signed
+    difference with its standard error (what a CPMC average feels), the largest relative one, how many walkers lie
+    above 1e-6 and 1e-4 relative, the worst three; the walkers with ok False (an FD sign flip) or a value not finite
+    left out and counted."""
+    keep = np.isfinite(got) & np.isfinite(want) & (True if ok is None else np.asarray(ok, bool))
+    if not keep.any():
+        print(f"    {label}: no walker to compare", flush=True)
+        return
+    signed = (got - want)[keep]
+    delta = np.abs(got - want)
+    relative = delta / np.maximum(np.abs(want), 1e-300)
+    worst = [i for i in np.argsort(np.where(keep, delta, -1.0))[::-1][:3] if keep[i]]
+    left_out = int((~keep).sum())
+    error = np.std(signed, ddof=1) / np.sqrt(len(signed)) if len(signed) > 1 else 0.0
+    print(f"    {label}: max |d| {delta[keep].max():.2e}, median {np.median(delta[keep]):.2e}, mean d "
+          f"{np.mean(signed):+.2e} +- {error:.1e}, max relative "
+          f"{relative[keep].max():.1e}; {int((relative[keep] > 1e-6).sum())} above 1e-6 and "
+          f"{int((relative[keep] > 1e-4).sum())} above 1e-4 relative of {int(keep.sum())}"
+          + (f", {left_out} left out (sign flip or not finite)" if left_out else "")
+          + "; worst " + ", ".join(f"{i}: {got[i]:.10f} vs {want[i]:.10f}" for i in worst), flush=True)
+
+
+def fd_stages(kind, args, measure, m_data, qa, qb, h1, scale, values, stage, checkpoint=lambda: None):
+    """--stages fd (module docstring) on the measured walkers qa, qb: per converter of --fd-converters and per chunk
+    size of --fd-chunks (default --measure-chunks), timed side by side (stage): the classical MPO energy of the walkers
+    converted by that converter, through the production path's structure (fd_energy.ClassicalEnergy: convert first,
+    then mpo_contract; with the production converter it is the production energy), and the FD energy. Then the FD
+    step scan through the compiled FD energy (the steps are arguments), and with --fd-reference-chi the exact
+    converter's FD energy at that bond on the first --fd-check-walkers walkers, one at a time. Every comparison walker
+    by walker (energy_deltas); the values go to `values` (--save-values), the timings to the rows (--out)."""
+    if kind != "dense" or measure.plan.dense is None or measure.kernels.overlap_plan.layout is None or not args.mpo:
+        raise SystemExit("--stages fd needs the dense engine with the trial in sector blocks and the MPO (--mpo)")
+    layout, batch_qr, trial = measure.kernels.overlap_plan.layout, measure.kernels.batch_qr, m_data.trial
+    gathers = fd_energy.interaction_gathers(h1, U)
+    steps, eps = fd_energy.fd_steps(h1, args.fd_eps), jnp.asarray(args.fd_eps)
+    nm = qa.shape[0]
+    n_classical = engine.divisor_at_least(nm, -(-nm // args.measure_chunks[0]))
+    production = values.get(f"energies@{nm // n_classical}")
+    source = "from the energy stage" if production is not None else "not timed (no energy stage)"
+    print(f"  {kind} fd: step {args.fd_eps:g}, converters {', '.join(args.fd_converters)}, measurement bond "
+          f"{measure.plan.dense.chi}; the production energy {source}", flush=True)
+    reference = None
+    if args.fd_reference_chi:
+        nc = min(args.fd_check_walkers, nm)
+        fd = fd_energy.make_fd_energy(fd_energy.fd_plan(measure.plan, "exact", chi=args.fd_reference_chi), layout,
+                                      batch_qr, args.fd_sequential)
+        start = time.perf_counter()
+        out = jax.jit(lambda a, b, t, g, s, e: fd.chunked(a, b, t, g, s, e, nc))(qa[:nc], qb[:nc], trial, gathers, steps,
+                                                                                 eps)
+        reference = values["fd_reference"] = np.asarray(jax.block_until_ready(out)[0])
+        print(f"  {kind} fd reference: the exact converter's FD energy at bond {args.fd_reference_chi}, {nc} walkers "
+              f"({time.perf_counter() - start:.1f} s with the compile): {energy_summary(reference)}", flush=True)
+        if production is not None:
+            energy_deltas(f"production (bond {measure.plan.dense.chi}) against the reference", production[:nc],
+                          reference)
+    for name in args.fd_converters:
+        plan = fd_energy.fd_plan(measure.plan, name)
+        fd = fd_energy.make_fd_energy(plan, layout, batch_qr, args.fd_sequential)
+        energies = fd_energy.make_classical_energy(plan, layout, batch_qr)
+        print(f"  {kind} fd_{name}: gates {plan.dense.gate}, moves {plan.dense.move}, bond {plan.dense.chi}"
+              f"{', the walkers swept one at a time' if args.fd_sequential else ''}", flush=True)
+        compiled_fd, classical = None, None
+        for k in args.fd_chunks or args.measure_chunks:  # both energies in the same chunks: the comparison is fair
+            n = engine.divisor_at_least(nm, -(-nm // k))
+            # the production path's energy (FusedMeasurement's convert-first structure, without szsz) with this
+            # converter: with "production" it is the production energy itself
+            out, _ = stage(f"classical_{name}@{nm // n}", lambda a, b, t, g, n=n: energies.chunked(a, b, t, g, n),
+                           (qa, qb, trial, m_data.htrial), scale)
+            if out is not None:
+                values[f"classical_{name}@{nm // n}"] = np.asarray(out)
+                classical = values[f"classical_{name}@{nm // n}"] if classical is None else classical
+                if production is not None and name != "production":
+                    energy_deltas(f"classical_{name} against production (the conversions apart)", np.asarray(out),
+                                  production)
+            out, compiled = stage(f"fd_{name}@{nm // n}", lambda a, b, t, g, s, e, n=n: fd.chunked(a, b, t, g, s, e, n),
+                                  (qa, qb, trial, gathers, steps, eps), scale)
+            if out is None:
+                continue
+            if compiled_fd is None:
+                compiled_fd = compiled
+            E, E1, E2, ok = (np.asarray(x) for x in out)
+            values.update({f"fd_{name}_energies@{nm // n}": E, f"fd_{name}_e1@{nm // n}": E1,
+                           f"fd_{name}_e2@{nm // n}": E2, f"fd_{name}_ok@{nm // n}": ok})
+            print(f"  {kind} fd_{name} local energies: {energy_summary(E)}; {int((~ok).sum())} sign flips; the first "
+                  f"ones {np.array2string(E[:4], precision=12)}, their U terms {np.array2string(E2[:4], precision=12)}",
+                  flush=True)
+            if classical is not None:
+                energy_deltas(f"fd_{name} against classical_{name} (the FD error alone, one-body only: the U terms are "
+                              f"the same)", E, classical, ok)
+            checkpoint()
+        if compiled_fd is None:
+            continue
+        for step in args.fd_eps_scan:  # the step's e^2 error against the overlaps' noise / e
+            E, _, _, ok = (np.asarray(x) for x in jax.block_until_ready(
+                compiled_fd(qa, qb, trial, gathers, fd_energy.fd_steps(h1, step), jnp.asarray(step))))
+            values[f"fd_{name}_step{step:g}"], values[f"fd_{name}_step{step:g}_ok"] = E, ok
+            if classical is not None:
+                energy_deltas(f"fd_{name} at step {step:g} against classical_{name} (the FD error alone)", E, classical,
+                              ok)
+        checkpoint()
+        if reference is not None:
+            nc = len(reference)
+            E = values[next(key for key in values if key.startswith(f"fd_{name}_energies@"))]
+            energy_deltas(f"fd_{name} against the reference", E[:nc], reference)
+            if classical is not None and name != "production":
+                energy_deltas(f"classical_{name} against the reference", classical[:nc], reference)
+    timed = [(f"tangent_w{weight:g}", fd_energy.make_tangent_energy(measure.plan, layout, batch_qr, h1, weight),
+              f"the derivative's weight {weight:g}") for weight in args.tangent_weights]
+    if args.excitation_energy:
+        timed.append(("excitation", fd_energy.make_excitation_energy(measure.plan, layout, batch_qr, h1),
+                      f"{qa.shape[-1]} + {qb.shape[-1]} excited determinants per walker, each converted on its own"))
+    for label, energies, what in timed:  # tangent and excitation energies, timed in the chunks of the classical one
+        print(f"  {kind} {label}: {what}, the measurement plan's conversion (gates {measure.plan.dense.gate}, moves "
+              f"{measure.plan.dense.move}, bond {measure.plan.dense.chi})", flush=True)
+        for k in args.fd_chunks or args.measure_chunks:
+            n = engine.divisor_at_least(nm, -(-nm // k))
+            name = f"{label}@{nm // n}"
+            out, _ = stage(name, lambda a, b, t, g, n=n: energies.chunked(a, b, t, g, n), (qa, qb, trial, gathers),
+                           scale)
+            if out is None:
+                continue
+            E, E1, E2, ok = (np.asarray(x) for x in out)
+            values.update({f"{name.replace('@', '_energies@')}": E, f"{name.replace('@', '_e1@')}": E1,
+                           f"{name.replace('@', '_e2@')}": E2, f"{name.replace('@', '_ok@')}": ok})
+            print(f"  {kind} {name} local energies: {energy_summary(E)}; {int((~ok).sum())} not finite", flush=True)
+            classical = values.get(f"classical_production@{nm // n}", production)
+            if classical is not None:
+                energy_deltas(f"{name} against the production energy at the same bond", E, classical, ok)
+            if reference is not None:
+                energy_deltas(f"{name} against the reference", E[:len(reference)], reference)
+            checkpoint()
+    if args.reference_bonds:
+        reference_bonds(kind, args, measure, m_data, qa, qb, h1, values, stage, gathers, steps, eps, checkpoint)
+    if args.fd_study:
+        fd_study(kind, args, measure, m_data, qa, qb, h1, values, checkpoint)
+
+
+def ground_truth_uncertainty(last, prev):
+    """The remaining error of the classical energy at the largest reference bond, per walker, from its changes over
+    the last two bond doublings: with geometric convergence (last < prev, ratio r = last / prev) the rest of the series
+    last r / (1 - r) = last^2 / (prev - last); otherwise the last change itself."""
+    converging = prev > last
+    return np.where(converging, last ** 2 / np.where(converging, prev - last, 1.0), last)
+
+
+def reference_bonds(kind, args, measure, m_data, qa, qb, h1, values, stage, gathers, steps, eps, checkpoint):
+    """--reference-bonds: on the first --fd-check-walkers walkers, one at a time, at each of these walker bonds (the
+    production conversion, gram gates and moves) the classical energy through the hopping groups' MPOs
+    (fd_energy.make_split_energy: the whole MPO's energy at a sixth of its memory) with each walker's discarded weight;
+    then with each converter of --reference-converters the FD energy at --reference-fd-bonds, one walker per call
+    (walker_by_walker), at --fd-eps and at each step of --fd-eps-scan. The classical energy converges to the exact local
+    energy as the discarded weight goes to 0: the largest bond is the reference of the production energy and of the
+    FD energy at the measurement bond, and of every smaller reference bond. The values are checkpointed after each."""
+    layout, batch_qr, trial = measure.kernels.overlap_plan.layout, measure.kernels.batch_qr, m_data.trial
+    nm = qa.shape[0]
+    nc = min(args.fd_check_walkers, nm)
+    groups = fd_energy.split_gathers(h1, U)
+    print(f"  {kind} references at walker bonds {sorted(args.reference_bonds)}, {nc} walkers: {len(groups)} hopping "
+          f"groups (MPO bond 6 each); FD ({', '.join(args.reference_converters) or 'none'} conversion) at bonds "
+          f"{sorted(args.reference_fd_bonds or args.reference_bonds)}, steps {args.fd_eps:g} and "
+          f"{' '.join(f'{s:g}' for s in args.fd_eps_scan) or 'no scan'}", flush=True)
+
+    def walker_by_walker(name, fn, data):
+        """fn compiled for one walker (stage: the first one, timed) and called on each of the first nc walkers from
+        the host: a loop of few walkers inside the program (lax.map over 10 chunks of one) took over 100 GB of host
+        memory to compile (jobs 7394966-71), 200 did not. Returns the outputs stacked over walkers and rerun(data),
+        the same over other arguments of the same shapes (the FD steps), or (None, None)."""
+        out, compiled = stage(name, fn, (qa[:1], qb[:1]) + data, nm)  # one walker's time, scaled to the nm walkers
+        if out is None:
+            return None, None
+
+        def rerun(data, first=None):
+            outs = ([first] if first is not None else []) + [compiled(qa[i:i + 1], qb[i:i + 1], *data)
+                                                            for i in range(0 if first is None else 1, nc)]
+            return tuple(np.concatenate([np.asarray(o[k]) for o in outs]) for k in range(len(outs[0])))
+
+        return rerun(data, out), rerun
+
+    # first the classical energy at every reference bond, smallest first, with the production conversion (the
+    # conversion does not change it: 4x4 job 7396386); the largest is the reference, saved before the FD passes. Then
+    # one FD pass per converter of --reference-converters at --reference-fd-bonds (default the reference bonds; the FD
+    # one-walker compile at bond 256 on the 6x6 took over 200 GB of host memory, jobs 7395248-53): the production one
+    # keeps the plain keys (fd_reference_m<chi>, ...), another one is in its keys (fd_reference_exact_m<chi>, ...).
+    for chi in sorted(args.reference_bonds):
+        split = fd_energy.make_split_energy(fd_energy.fd_plan(measure.plan, "production", chi=chi), layout, batch_qr)
+        out, _ = walker_by_walker(f"reference_m{chi}@1", lambda a, b, t, g: split(a, b, t, g), (trial, groups))
+        if out is not None:
+            E, discarded = out
+            values[f"reference_m{chi}"], values[f"discarded_m{chi}"] = E, discarded
+            print(f"  {kind} classical at walker bond {chi}: {energy_summary(E)}; discarded weight median "
+                  f"{np.median(discarded):.2e}, largest {np.max(discarded):.2e}", flush=True)
+            checkpoint()
+    tangent_bonds = sorted(args.reference_tangent_bonds or args.reference_fd_bonds or args.reference_bonds)
+    for weight in args.tangent_weights:  # the tangent energy (production conversion) before the FD passes
+        for chi in tangent_bonds:
+            tangent = fd_energy.make_tangent_energy(fd_energy.fd_plan(measure.plan, "production", chi=chi), layout,
+                                                    batch_qr, h1, weight)
+            out, _ = walker_by_walker(f"tangent_reference_w{weight:g}_m{chi}@1",
+                                      lambda a, b, t, g: tangent(a, b, t, g), (trial, gathers))
+            if out is None:
+                continue
+            E, E1, E2, ok = out
+            tag = f"w{weight:g}_m{chi}"
+            values.update({f"tangent_reference_{tag}": E, f"tangent_reference_e1_{tag}": E1,
+                           f"tangent_reference_e2_{tag}": E2, f"tangent_reference_ok_{tag}": ok})
+            print(f"  {kind} tangent (weight {weight:g}) at walker bond {chi}: {energy_summary(E)}; "
+                  f"{int((~ok).sum())} not finite", flush=True)
+            checkpoint()
+    excitation_bonds = sorted(args.reference_excitation_bonds or args.reference_fd_bonds or args.reference_bonds) \
+        if args.excitation_energy else []
+    for chi in excitation_bonds:  # the excitation energy (production conversion of every determinant)
+        excitation = fd_energy.make_excitation_energy(fd_energy.fd_plan(measure.plan, "production", chi=chi), layout,
+                                                      batch_qr, h1)
+        out, _ = walker_by_walker(f"excitation_reference_m{chi}@1", lambda a, b, t, g: excitation(a, b, t, g),
+                                  (trial, gathers))
+        if out is None:
+            continue
+        E, E1, E2, ok = out
+        values.update({f"excitation_reference_m{chi}": E, f"excitation_reference_e1_m{chi}": E1,
+                       f"excitation_reference_e2_m{chi}": E2, f"excitation_reference_ok_m{chi}": ok})
+        print(f"  {kind} excitation at walker bond {chi}: {energy_summary(E)}; {int((~ok).sum())} not finite",
+              flush=True)
+        checkpoint()
+    for converter in args.reference_converters:
+        tag = "" if converter == "production" else f"{converter}_"
+        for chi in sorted(args.reference_fd_bonds or args.reference_bonds):
+            fd = fd_energy.make_fd_energy(fd_energy.fd_plan(measure.plan, converter, chi=chi), layout, batch_qr)
+            out, rerun = walker_by_walker(f"fd_reference_{tag}m{chi}@1",
+                                          lambda a, b, t, g, s, e: fd(a, b, t, g, s, e), (trial, gathers, steps, eps))
+            if out is None:
+                continue
+            E, E1, E2, ok = out
+            values.update({f"fd_reference_{tag}m{chi}": E, f"fd_reference_e1_{tag}m{chi}": E1,
+                           f"fd_reference_e2_{tag}m{chi}": E2, f"fd_reference_ok_{tag}m{chi}": ok})
+            print(f"  {kind} FD ({converter} conversion) at walker bond {chi}: {energy_summary(E)}; "
+                  f"{int((~ok).sum())} sign flips", flush=True)
+            checkpoint()
+            for step in args.fd_eps_scan:  # the same compiled FD energy at each step of --fd-eps-scan
+                E, _, _, ok = rerun((trial, gathers, fd_energy.fd_steps(h1, step), jnp.asarray(step)))
+                values[f"fd_reference_{tag}m{chi}_step{step:g}"] = E
+                values[f"fd_reference_ok_{tag}m{chi}_step{step:g}"] = ok
+            checkpoint()
+    done = [chi for chi in sorted(args.reference_bonds) if f"reference_m{chi}" in values]
+    if not done:
+        return
+    best = values[f"reference_m{done[-1]}"]
+    if len(done) >= 3:  # the reference's own error, from the convergence of its last two bond doublings
+        last = np.abs(best - values[f"reference_m{done[-2]}"])
+        prev = np.abs(values[f"reference_m{done[-2]}"] - values[f"reference_m{done[-3]}"])
+        uncertainty = values["reference_uncertainty"] = ground_truth_uncertainty(last, prev)
+        print(f"  {kind} the reference's own error (geometric convergence over bonds {done[-3:]}): median "
+              f"{np.nanmedian(uncertainty):.2e}, largest {np.nanmax(uncertainty):.2e}; differences below it are not "
+              f"resolved", flush=True)
+    print(f"  {kind} against the classical energy at walker bond {done[-1]} (the reference):", flush=True)
+    for chi in done[:-1]:
+        energy_deltas(f"classical (production) at bond {chi}", values[f"reference_m{chi}"], best)
+    for weight in args.tangent_weights:
+        for chi in tangent_bonds:
+            tag = f"w{weight:g}_m{chi}"
+            if f"tangent_reference_{tag}" not in values:
+                continue
+            E, ok = values[f"tangent_reference_{tag}"], values[f"tangent_reference_ok_{tag}"]
+            energy_deltas(f"tangent (weight {weight:g}) at bond {chi}", E, best, ok)
+            if f"reference_m{chi}" in values and chi != done[-1]:  # against the classical energy at its own bond
+                energy_deltas(f"tangent (weight {weight:g}) at bond {chi} against classical at bond {chi}", E,
+                              values[f"reference_m{chi}"], ok)
+    for chi in excitation_bonds:
+        if f"excitation_reference_m{chi}" not in values:
+            continue
+        E, ok = values[f"excitation_reference_m{chi}"], values[f"excitation_reference_ok_m{chi}"]
+        energy_deltas(f"excitation at bond {chi}", E, best, ok)
+        if f"reference_m{chi}" in values and chi != done[-1]:  # against the classical energy at its own bond
+            energy_deltas(f"excitation at bond {chi} against classical at bond {chi}", E, values[f"reference_m{chi}"],
+                          ok)
+    for converter in args.reference_converters:
+        tag = "" if converter == "production" else f"{converter}_"
+        for chi in sorted(args.reference_fd_bonds or args.reference_bonds):
+            if f"fd_reference_{tag}m{chi}" in values:
+                energy_deltas(f"FD ({converter} conversion) at bond {chi}", values[f"fd_reference_{tag}m{chi}"], best,
+                              values[f"fd_reference_ok_{tag}m{chi}"])
+                for step in args.fd_eps_scan:  # each walker's FD energy against the reference, step by step
+                    if f"fd_reference_{tag}m{chi}_step{step:g}" in values:
+                        energy_deltas(f"FD ({converter} conversion) at bond {chi}, step {step:g}",
+                                      values[f"fd_reference_{tag}m{chi}_step{step:g}"], best,
+                                      values[f"fd_reference_ok_{tag}m{chi}_step{step:g}"])
+                if f"reference_m{chi}" in values:  # against the classical energy at its own bond: the FD error alone
+                    energy_deltas(f"FD ({converter} conversion) at bond {chi} against classical at bond {chi}",
+                                  values[f"fd_reference_{tag}m{chi}"], values[f"reference_m{chi}"],
+                                  values[f"fd_reference_ok_{tag}m{chi}"])
+    bond = measure.plan.dense.chi
+    for key, label in (("classical_production@", "production"), ("fd_production_energies@", "FD")):
+        got = next((values[k] for k in sorted(values) if k.startswith(key)), None)
+        if got is not None:
+            energy_deltas(f"{label} at the measurement bond {bond} (the timed run)", got[:nc], best)
+
+
+def study_grid(lo, hi, per_decade):
+    """The FD study's steps h = 10^lo .. 10^hi, per_decade per decade ((n + 1,), the decades exact), and its points
+    e = -h[::-1], 0, h (2 n + 3,): e = 0 at index n + 1, +h[j] at n + 2 + j and -h[j] at n - j."""
+    n = int(round((hi - lo) * per_decade))
+    h = 10.0 ** (lo + np.arange(n + 1) / per_decade)
+    return h, np.concatenate([-h[::-1], [0.0], h])
+
+
+def study_reference(paths, bond, values):
+    """(E_ref, classical, fd) of the walkers from --study-reference (--save-values files of reference runs on the same
+    walkers) and this run's values (first): E_ref the classical energy at the largest bond (reference_m<chi>),
+    classical the one at the study bond (None if not there), fd {(converter, step): (E, ok)} the saved FD energies at
+    the study bond (reference_bonds' fd_reference_<tag>m<bond>_step<h>; converter "production" for no tag)."""
+    saved = dict(values)
+    for path in paths:
+        with np.load(path) as f:
+            for key in f.files:
+                saved.setdefault(key, f[key])
+    bonds = sorted(int(m.group(1)) for k in saved if (m := re.fullmatch(r"reference_m(\d+)", k)))
+    fd = {}
+    for key in saved:
+        m = re.fullmatch(rf"fd_reference_(\w*?)m{bond}_step(.+)", key)
+        if m and not m.group(1).startswith(("ok_", "e1_", "e2_")):
+            ok = saved.get(f"fd_reference_ok_{m.group(1)}m{bond}_step{m.group(2)}")
+            fd[(m.group(1).rstrip("_") or "production", float(m.group(2)))] = (saved[key], ok)
+    if not bonds:
+        return None, None, fd
+    return saved[f"reference_m{bonds[-1]}"], saved.get(f"reference_m{bond}"), fd
+
+
+def study_walker(out, n_points, window):
+    """One walker's scan (fd_energy.make_overlap_scan, its chunks concatenated on the host) reduced: the overlaps and
+    U terms per step, and per channel and gate the relative gap at the cut (1 - first dropped / last kept weight; 1
+    where nothing is dropped), the discarded weight, the excess, the kept-set switches between neighbouring steps (the
+    kept states per charge change) and the weights and charges around the cut."""
+    log_o, log_unit, sign, e2 = (np.concatenate([part[k] for part in out])[:n_points] for k in range(4))
+    channels = []
+    for c in range(2):
+        spectra = {name: np.concatenate([part[4][c][name] for part in out])[:n_points] for name in out[0][4][c]}
+        if not spectra:  # a channel without gates
+            continue
+        weights = spectra["weights"]
+        with np.errstate(divide="ignore", invalid="ignore"):  # nothing dropped: NaN or a zero last weight
+            gap = 1.0 - weights[..., window] / weights[..., window - 1]
+        channels.append(dict(gap=np.where(np.isfinite(gap) & (spectra["discarded"] > 0), gap, 1.0),
+                             discarded=spectra["discarded"], excess=spectra["excess"],
+                             switches=np.any(spectra["counts"][1:] != spectra["counts"][:-1], axis=-1),
+                             weights=weights, charges=spectra["charges"]))
+    return dict(log_o=log_o, log_unit=log_unit, sign=sign, e2=e2, channels=channels)
+
+
+def fd_study(kind, args, measure, m_data, qa, qb, h1, values, checkpoint):
+    """--fd-study: why the FD energy of a few walkers is far worse than the median's (fd_energy's module docstring has
+    the mechanism under test; plot_fd_energy.py --study plots it). On the first --fd-check-walkers walkers, at walker
+    bond --study-bond (default the measurement bond) with the --study-converter conversion: each walker's overlap
+    log|<T|W_chi(e)>| on a grid of steps e (--study-grid lo hi per_decade: |e| from 10^lo to 10^hi, both signs and 0;
+    fd_energy.make_overlap_scan, --study-chunk steps per call), with every gate's Schmidt spectrum around its cut
+    (--study-window states either side). From it, per walker:
+      the FD energy at every step h of the grid, against the reference (--study-reference: --save-values files of a
+        reference run on the same walkers, whose classical energy at the largest bond is the reference; or this run's
+        --reference-bonds), checked against the FD energies those files saved at the same steps;
+      the kept-set switches: the gates whose kept states per charge change between neighbouring steps (a crossing at
+        the cut), counted within each FD window [-h, h], and the overlap's jump across each (the overlap minus the
+        reference slope, between the two steps);
+      the smallest relative gap at a cut, the discarded weight and the excess (dense_conversion._cut_spectrum).
+    Printed: the population's FD error per decade step, split by whether the window holds a switch; how steep the
+    overlap is between neighbouring steps with and without a switch (whether switches explain the steep stretches); the
+    jumps against the cut amplitude over the overlap; for a few walkers (--study-walkers; default the 3 worst at the
+    steps --study-steps, the median one and the best one) the error per step with the switches, and the same scan at
+    --study-reference-bond (default twice the bond; 0: none), where the jumps should shrink with the cut weights.
+    Then the frozen choice (fd_energy.make_fd_energy(freeze=True)): the same scan of every walker with its own kept
+    states per charge (at e = 0) imposed at every step, once per --study-freeze-ties value (near-ties inside a charge
+    within that relative gap dropped first; 0: none dropped), and the FD error at --study-steps of the free and the
+    frozen choices side by side, walker by walker. Everything goes to the values (study_*)."""
+    layout, batch_qr, trial = measure.kernels.overlap_plan.layout, measure.kernels.batch_qr, m_data.trial
+    gathers = fd_energy.interaction_gathers(h1, U)
+    nc = min(args.fd_check_walkers, qa.shape[0])
+    bond = args.study_bond or measure.plan.dense.chi
+    h, eps = study_grid(*args.study_grid)
+    zero, n_points, w = len(h), len(eps), args.study_window
+    plus, minus = zero + 1 + np.arange(len(h)), zero - 1 - np.arange(len(h))
+    at_steps = [int(np.argmin(np.abs(np.log(h / s)))) for s in args.study_steps]  # the reported FD steps in the grid
+
+    def scan_walkers(chi, walkers, chunk, window=w, freeze=False, tie=0.0):
+        """Each walker's scan at walker bond chi, compiled once for `chunk` steps per call (study_walker); freeze:
+        the frozen choice with this tie (window 0: no spectra)."""
+        plan = fd_energy.fd_plan(measure.plan, args.study_converter, chi=chi)
+        scan = fd_energy.make_overlap_scan(plan, layout, batch_qr, window, freeze, tie)
+        points = np.concatenate([eps, np.zeros(-n_points % chunk)])
+        props = [fd_energy.propagators(h1, points[k:k + chunk]) for k in range(0, len(points), chunk)]
+        compiled, seconds = compile_timed(scan, (qa[0], qb[0], props[0], trial, gathers))
+        memory = compiled.memory_analysis()
+        what = f"bond {chi} ({args.study_converter} conversion" + (f", frozen choice, tie {tie:g})" if freeze else ")")
+        print(f"  {kind} study scan at {what}: compiled in {seconds:.1f} s for {chunk} steps per call"
+              + (f", XLA temp {memory.temp_size_in_bytes / 2 ** 30:.2f} GB" if memory else "")
+              + f"; host peak RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20:.1f} GB", flush=True)
+        start, out = time.perf_counter(), []
+        for i in walkers:
+            out.append(study_walker([jax.device_get(compiled(qa[i], qb[i], p, trial, gathers)) for p in props],
+                                    n_points, max(window, 1)))
+        print(f"  {kind} study scan at {what}: {len(walkers)} walkers x {n_points} steps in "
+              f"{time.perf_counter() - start:.1f} s", flush=True)
+        return out
+
+    def fd_of(scan):
+        """(FD energy, ok) at every step h of the grid from a walker's scan."""
+        E = (scan["log_o"][plus] - scan["log_o"][minus]) / (2.0 * h) + scan["e2"][zero]
+        s = scan["sign"]
+        return E, (s[plus] == s[zero]) & (s[minus] == s[zero]) & np.isfinite(E)
+
+    def switch_count(scan):
+        """(n_points - 1,) the kept-set switches between neighbouring steps, both channels and all gates."""
+        return sum(ch["switches"].sum(axis=-1) for ch in scan["channels"])
+
+    print(f"  {kind} FD study: {nc} walkers, bond {bond}, {args.study_converter} conversion, {n_points} steps "
+          f"(|e| 1e{args.study_grid[0]:g} .. 1e{args.study_grid[1]:g}, {args.study_grid[2]:g} per decade), "
+          f"{w} states either side of each cut", flush=True)
+    scans = scan_walkers(bond, range(nc), args.study_chunk)
+    E_ref, classical, saved_fd = study_reference(args.study_reference, bond, values)
+    fd = np.array([fd_of(s)[0] for s in scans])
+    ok = np.array([fd_of(s)[1] for s in scans])
+    if E_ref is None:
+        E_ref = fd[:, -1]
+        print(f"  {kind} study: no reference energy (--study-reference); the FD energy at the largest step "
+              f"{h[-1]:g} stands in for it", flush=True)
+    E_ref = np.asarray(E_ref)[:nc]
+    for (converter, step), (E, saved_ok) in sorted(saved_fd.items()):  # the walkers and the grid against saved runs
+        j = np.flatnonzero(np.isclose(h, step, rtol=1e-9))
+        if len(j) and converter == args.study_converter:
+            keep = ok[:, j[0]] & (True if saved_ok is None else np.asarray(saved_ok, bool)[:nc])
+            print(f"  {kind} study: the FD energy at step {step:g} against the saved one ({converter} conversion): "
+                  f"max |d| {np.max(np.abs(fd[keep, j[0]] - np.asarray(E)[:nc][keep])):.2e} over {int(keep.sum())} "
+                  f"walkers", flush=True)
+    error = np.abs(fd - E_ref[:, None])
+    switches = np.array([switch_count(s) for s in scans])  # (nc, n_points - 1)
+    # the switches within each window [-h_j, h_j]: the intervals between steps minus[j] .. plus[j]
+    cumulative = np.concatenate([np.zeros((nc, 1)), np.cumsum(switches, axis=1)], axis=1)
+    in_window = cumulative[:, plus] - cumulative[:, minus]
+    min_gap = np.array([np.min([ch["gap"].min(axis=-1) for ch in s["channels"]], axis=0) for s in scans])
+    excess = np.array([sum(ch["excess"].sum(axis=-1) for ch in s["channels"]) for s in scans])
+    discarded = np.array([sum(ch["discarded"].sum(axis=-1) for ch in s["channels"]) for s in scans])
+    log_unit = np.array([s["log_unit"] for s in scans])
+    log_o = np.array([s["log_o"] for s in scans])
+    e1_ref = E_ref - np.array([s["e2"][zero] for s in scans])
+    residual = log_o - log_o[:, zero:zero + 1] - eps[None, :] * e1_ref[:, None]
+    values.update(study_eps=eps, study_h=h, study_bond=np.asarray(bond), study_converter=np.asarray(args.study_converter),
+                  study_log_o=log_o, study_log_unit=log_unit, study_sign=np.array([s["sign"] for s in scans]),
+                  study_e2=np.array([s["e2"] for s in scans]), study_min_gap=min_gap, study_excess=excess,
+                  study_discarded=discarded, study_switches=switches, study_fd=fd, study_fd_ok=ok,
+                  study_in_window=in_window, study_reference=E_ref, study_residual=residual)
+    if classical is not None:
+        values["study_production"] = np.asarray(classical)[:nc]
+    for c in range(len(scans[0]["channels"])):  # per gate at e = 0, every walker
+        for name in ("gap", "discarded", "excess"):
+            values[f"study_{name}0_c{c}"] = np.array([s["channels"][c][name][zero] for s in scans])
+    checkpoint()
+
+    # the population, step by step: the error with and without a switch in the window
+    print(f"  {kind} study: |FD - reference| per step over {nc} walkers (sign flips left out); switch = a kept-set "
+          f"switch within [-h, h]" + (f"; production at bond {bond}: median "
+                                      f"{np.median(np.abs(values['study_production'] - E_ref)):.2e}, largest "
+                                      f"{np.max(np.abs(values['study_production'] - E_ref)):.2e}"
+                                      if classical is not None else ""), flush=True)
+    for j in range(len(h)):
+        if abs(np.log10(h[j]) - round(np.log10(h[j]))) > 1e-9:
+            continue
+        keep = ok[:, j]
+        if not keep.any():
+            continue
+        e, hit = error[keep, j], in_window[keep, j] > 0
+        part = lambda x: f"{np.median(x):.2e} (n {len(x)})" if len(x) else "- (n 0)"
+        print(f"    h {h[j]:7.0e}: median {np.median(e):.2e}, mean {np.mean(e):.2e}, rms {np.sqrt(np.mean(e ** 2)):.2e},"
+              f" largest {np.max(e):.2e}; median with a switch {part(e[hit])}, without {part(e[~hit])}; switches in "
+              f"the window: mean {in_window[keep, j].mean():.2f}, walkers with any {int(hit.sum())}", flush=True)
+
+    # how steep the overlap is between neighbouring steps, with and without a switch: a stretch steeper than 1 would
+    # be an FD error above 1 if it were the whole window
+    width = np.diff(eps)
+    slope = np.abs(np.diff(residual, axis=1)) / width[None, :]
+    has, steep = switches > 0, slope > 1.0
+    near = np.minimum(min_gap[:, 1:], min_gap[:, :-1]) < args.study_tie
+    print(f"  {kind} study: |overlap slope - reference| between neighbouring steps: with a switch median "
+          f"{np.median(slope[has]) if has.any() else float('nan'):.2e} ({int(has.sum())} intervals, "
+          f"{int((steep & has).sum())} steeper than 1), without {np.median(slope[~has]):.2e} ({int((~has).sum())}, "
+          f"{int((steep & ~has).sum())} steeper than 1, of which {int((steep & ~has & near).sum())} next to a cut gap "
+          f"below {args.study_tie:g}: an avoided crossing)", flush=True)
+    single = switches == 1  # the jumps of single switches against the cut amplitude over the overlap
+    if single.any():
+        jump = np.diff(residual, axis=1)[single]
+        cut = []
+        for i, k in zip(*np.nonzero(single)):
+            for ch in scans[i]["channels"]:
+                g = np.flatnonzero(ch["switches"][k])
+                if len(g):
+                    cut.append(np.sqrt(np.nanmax(ch["weights"][k:k + 2, g[0], w - 1:w + 1])))
+        ratio = np.abs(jump) * np.exp(np.minimum(log_unit[:, 1:], log_unit[:, :-1])[single]) / np.asarray(cut)
+        values.update(study_jump=jump, study_jump_cut=np.asarray(cut),
+                      study_jump_walker=np.nonzero(single)[0], study_jump_interval=np.nonzero(single)[1])
+        print(f"  {kind} study: {int(single.sum())} single switches: |jump| median {np.median(np.abs(jump)):.2e}, "
+              f"largest {np.max(np.abs(jump)):.2e}; |jump| |<T|Q>| / cut amplitude median {np.median(ratio):.2e} "
+              f"(quartiles {np.percentile(ratio, 25):.2e} .. {np.percentile(ratio, 75):.2e})", flush=True)
+    central = (np.abs(eps[:-1]) <= 1e-3) & (np.abs(eps[1:]) <= 1e-3)
+    if central.any() and eps[1:][central].max() > 0:
+        span = eps[1:][central].max() - eps[:-1][central].min()
+        print(f"  {kind} study: switches per walker per unit step within |e| <= {span / 2:g}: "
+              f"{switches[:, central].sum() / nc / span:.1f} (the chance of one within [-h, h] is about twice this "
+              f"times h while small)", flush=True)
+
+    # a few walkers in detail: by the largest error at the reported steps
+    if args.study_walkers:
+        selected = [i for i in args.study_walkers if i < nc]
+    else:
+        worst = np.max(np.where(ok[:, at_steps], error[:, at_steps], -1.0), axis=1)
+        order = [i for i in np.argsort(worst)[::-1] if worst[i] >= 0]
+        selected = list(dict.fromkeys(order[:3] + [order[len(order) // 2], order[-1]]))
+    values["study_selected"] = np.asarray(selected)
+    print(f"  {kind} study walkers {selected} (|FD - reference| per decade step; [switches in the window]):", flush=True)
+    decades = [j for j in range(len(h)) if abs(np.log10(h[j]) - round(np.log10(h[j]))) < 1e-9]
+    for i in selected:
+        steps = ", ".join(f"{h[j]:.0e} {error[i, j]:.1e}[{int(in_window[i, j])}]" for j in decades)
+        production = f", production {abs(values['study_production'][i] - E_ref[i]):.1e}" if classical is not None else ""
+        print(f"    walker {i}: E_ref {E_ref[i]:.6f}{production}; |<T|Q>| {np.exp(log_unit[i, zero]):.2e}, discarded "
+              f"{discarded[i, zero]:.1e}, excess {excess[i, zero]:.1e}, smallest cut gap {min_gap[i, zero]:.1e}; "
+              f"{steps}", flush=True)
+    focus = []  # per selected walker the switching gate nearest to e = 0 (else the smallest gap at 0): its spectrum
+    for i in selected:
+        best = None
+        for c, ch in enumerate(scans[i]["channels"]):
+            for k, g in zip(*np.nonzero(ch["switches"])):
+                distance = min(abs(eps[k]), abs(eps[k + 1]))
+                if best is None or distance < best[0]:
+                    best = (distance, c, g)
+        if best is None:
+            c = int(np.argmin([ch["gap"][zero].min() for ch in scans[i]["channels"]]))
+            best = (None, c, int(np.argmin(scans[i]["channels"][c]["gap"][zero])))
+        _, c, g = best
+        focus.append((c, g))
+        ch = scans[i]["channels"][c]
+        values[f"study_focus_weights_{i}"], values[f"study_focus_charges_{i}"] = ch["weights"][:, g], ch["charges"][:, g]
+        values[f"study_switches_{i}"] = np.concatenate([s["switches"] for s in scans[i]["channels"]], axis=1)
+    values["study_focus"] = np.asarray(focus)
+    checkpoint()
+
+    # the frozen choice: every walker's own kept states per charge imposed at every step, per tie
+    variants = [("free", fd, ok)]
+    for tie in args.study_freeze_ties:
+        frozen = scan_walkers(bond, range(nc), args.study_chunk, window=0, freeze=True, tie=tie)
+        E, good = np.array([fd_of(s)[0] for s in frozen]), np.array([fd_of(s)[1] for s in frozen])
+        log_f = np.array([s["log_o"] for s in frozen])
+        e2_f = np.array([s["e2"] for s in frozen])
+        tag = f"study_frozen_t{tie:g}"
+        values.update({f"{tag}_fd": E, f"{tag}_fd_ok": good, f"{tag}_log_o": log_f, f"{tag}_e2": e2_f,
+                       f"{tag}_residual": log_f - log_f[:, zero:zero + 1]
+                                          - eps[None, :] * (E_ref - e2_f[:, zero])[:, None]})
+        variants.append((f"frozen, tie {tie:g}", E, good))
+        checkpoint()
+    values.update(study_steps=np.asarray(h[at_steps]), study_freeze_ties=np.asarray(args.study_freeze_ties, float))
+    print(f"  {kind} study: FD against the reference at the steps {', '.join(f'{h[j]:.0e}' for j in at_steps)}, free "
+          f"and frozen choice (|d|: median, rms, largest; mean signed d +- standard error"
+          + (f"; production at bond {bond}: median {np.median(np.abs(values['study_production'] - E_ref)):.2e}, "
+             f"largest {np.max(np.abs(values['study_production'] - E_ref)):.2e}, mean "
+             f"{np.mean(values['study_production'] - E_ref):+.2e}" if classical is not None else "") + "):", flush=True)
+    for name, E, good in variants:
+        for j in at_steps:
+            keep = good[:, j]
+            d = (E[:, j] - E_ref)[keep]
+            print(f"    {name:<18} h {h[j]:.0e}: median {np.median(np.abs(d)):.2e}, rms {np.sqrt(np.mean(d ** 2)):.2e}, "
+                  f"largest {np.max(np.abs(d)):.2e}; mean {np.mean(d):+.2e} +- {np.std(d, ddof=1) / np.sqrt(len(d)):.1e}"
+                  f"; {int((~keep).sum())} sign flips", flush=True)
+    for j in at_steps:  # the worst free walkers, free against frozen
+        free = np.where(ok[:, j], error[:, j], -1.0)
+        print(f"    h {h[j]:.0e}, the 5 worst free walkers (free -> frozen per tie; switches in the window): "
+              + "; ".join(f"{i}: {free[i]:.1e} -> " + ", ".join(f"{abs(E[i, j] - E_ref[i]):.1e}" for _, E, _ in variants[1:])
+                          + f" [{int(in_window[i, j])}]" for i in np.argsort(free)[::-1][:5]), flush=True)
+    ref_bond = 2 * bond if args.study_reference_bond < 0 else args.study_reference_bond
+    if ref_bond:
+        refs = scan_walkers(ref_bond, selected, args.study_reference_chunk)
+        values.update(study_ref_bond=np.asarray(ref_bond), study_ref_log_o=np.array([s["log_o"] for s in refs]),
+                      study_ref_sign=np.array([s["sign"] for s in refs]), study_ref_e2=np.array([s["e2"] for s in refs]),
+                      study_ref_switches=np.array([switch_count(s) for s in refs]),
+                      study_ref_min_gap=np.array([np.min([ch["gap"].min(axis=-1) for ch in s["channels"]], axis=0)
+                                                  for s in refs]),
+                      study_ref_fd=np.array([fd_of(s)[0] for s in refs]),
+                      study_ref_fd_ok=np.array([fd_of(s)[1] for s in refs]))
+        for i, s in zip(selected, refs):
+            E = fd_of(s)[0]
+            n_switch = switch_count(s)
+            steps = ", ".join(f"{h[j]:.0e} {abs(E[j] - E_ref[i]):.1e}" for j in decades)
+            print(f"    walker {i} at bond {ref_bond}: {int(n_switch.sum())} switches on the grid (bond {bond}: "
+                  f"{int(switch_count(scans[i]).sum())}); {steps}", flush=True)
+        checkpoint()
+
+
 def profile_engine(kind, args, trial, htrial, nelec, h1):
     """The stage table of one engine (module docstring); returns its rows."""
-    state = saved_state(args.walkers, args.n_walkers)
+    state = saved_state(args.walkers, args.n_walkers, args.distinct_walkers)
     nw, L = state.walkers[0].shape[:2]
     params = make_params(kind, args, nw)
     sys = System(len(h1), nelec, "unrestricted")
@@ -707,9 +1337,10 @@ def profile_engine(kind, args, trial, htrial, nelec, h1):
         try:
             compiled, compile_seconds = compile_timed(fn, inputs)
             memory = compiled.memory_analysis()  # XLA's buffers: an out-of-memory stage still says what it needed
-            if memory is not None:
+            if memory is not None:  # with the host's peak RSS so far (Linux: KiB), which compiles have raised before
                 print(f"  {kind} {name}: XLA memory (GB) temp {memory.temp_size_in_bytes / 2 ** 30:.2f}, argument "
-                      f"{memory.argument_size_in_bytes / 2 ** 30:.2f}, output {memory.output_size_in_bytes / 2 ** 30:.2f}",
+                      f"{memory.argument_size_in_bytes / 2 ** 30:.2f}, output {memory.output_size_in_bytes / 2 ** 30:.2f}"
+                      f"; host peak RSS {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2 ** 20:.1f} GB",
                       flush=True)
             start = time.perf_counter()
             out = jax.block_until_ready(compiled(*inputs))
@@ -814,6 +1445,14 @@ def profile_engine(kind, args, trial, htrial, nelec, h1):
                 print(f"  {kind} fused local energies: {energy_summary(energies)}; the first ones "
                       f"{np.array2string(energies[:6], precision=13)}; szsz of the first walker, row 0: "
                       f"{np.array2string(matrices[0, 0, :4], precision=13)}", flush=True)
+    def checkpoint():  # the values so far, so that a job killed later keeps them
+        if args.save_values:
+            path = Path(f"{args.save_values}_{kind}.npz")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(path, **values)
+
+    if "fd" in args.stages:
+        fd_stages(kind, args, measure, m_data, qa, qb, h1, nw / nm, values, stage, checkpoint)
     if args.save_values:
         path = Path(f"{args.save_values}_{kind}.npz")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -843,7 +1482,8 @@ def summarize(rows):
                     print(f"    {name:<12} {r['ms'] * r['of_half_step']:8.1f} ms per half step "
                           f"({100 * r['ms'] * r['of_half_step'] / parts:4.1f}%)")
             propagation = seconds(half["stage"]) + 2 * mine["walker_qr"]["ms"] / 1e3
-        for size in sorted({name.split("@")[1] for name in mine if "@" in name}, key=int):
+        measured = ("energy@", "szsz@", "fused@")
+        for size in sorted({name.split("@")[1] for name in mine if name.startswith(measured)}, key=int):
             if f"fused@{size}" in mine:
                 measurement, what = seconds(f"fused@{size}"), f"fused {seconds(f'fused@{size}'):.1f} s"
             else:  # szsz absent with --stages without szsz
@@ -852,6 +1492,16 @@ def summarize(rows):
             print(f"{kind}: measurement in chunks of {size} per block {measurement:.1f} s ({what})"
                   + (f"; projected block {propagation + measurement:.1f} s (propagation {propagation:.1f} s)"
                      if half is not None else ""))
+        for name in sorted(name for name in mine if name.startswith("fd_")):
+            base = "classical_" + name[len("fd_"):]  # the same converter and chunks through the production path
+            against = (f"; {base} {seconds(base):.1f} s, {seconds(base) / seconds(name):.2f}x the FD time"
+                       if base in mine else "")
+            print(f"{kind}: {name} per block {seconds(name):.1f} s{against}")
+        for name in sorted(name for name in mine if name.startswith(("tangent_w", "excitation@"))):  # not references
+            base = "classical_production@" + name.split("@")[1]  # the production energy in the same chunks
+            against = (f"; {base} {seconds(base):.1f} s, {seconds(base) / seconds(name):.2f}x the "
+                       f"{name.split('_')[0].split('@')[0]} time" if base in mine else "")
+            print(f"{kind}: {name} per block {seconds(name):.1f} s{against}")
 
 
 def compare_values(path_a, path_b):
@@ -876,8 +1526,12 @@ def compare_values(path_a, path_b):
             if other != key:
                 key = f"{key} against {other}"
             if x.shape != y.shape:
-                print(f"  {key}: shapes {x.shape} and {y.shape}")
-                continue
+                if not (x.ndim and x.shape[1:] == y.shape[1:]):
+                    print(f"  {key}: shapes {x.shape} and {y.shape}")
+                    continue
+                n = min(len(x), len(y))  # runs of the same walker file measure its first walkers
+                print(f"  {key}: the first {n} walkers ({len(x)} in A, {len(y)} in B)")
+                x, y = x[:n], y[:n]
             finite = np.isfinite(x) & np.isfinite(y)
             scale = np.abs(x[finite]).max(initial=0.0)
             delta = np.abs(x - y)[finite]
@@ -907,6 +1561,10 @@ def main(argv=None):
                              "ex_6x6_doped_diag.py --trial-file")
     parser.add_argument("--side", type=int, default=6,
                         help="the open side x side lattice (default 6); another side needs --trial-file and --walkers")
+    parser.add_argument("--rotation", type=float, default=None,
+                        help="the trial's spin rotation about y in degrees, as ex_6x6_doped_diag.py --rotation (default "
+                             "90, 0 for a spin-singlet trial file); 0 keeps its (N_up, N_dn) labels, which the dense "
+                             "engine blocks on both (TROT_DENSE_LABELS=pair) or on N (number)")
     parser.add_argument("--chi-w", type=int, default=16)
     parser.add_argument("--orbital-plan", default="rank_exact", choices=["adaptive", "rank_exact", "maximal"],
                         help="gate plan of the walker conversion (the production default is rank_exact)")
@@ -922,9 +1580,86 @@ def main(argv=None):
                         help="energy through the MPO with dense walker legs (energy_kernel='mpo'): no H|trial> cache is "
                              "loaded; the szsz stage runs on the same dense legs (dense_engine.szsz_contract)")
     parser.add_argument("--stages", nargs="+", default=["propagation", "energy", "szsz"],
-                        choices=["propagation", "energy", "szsz", "fused", "charges", "grouped"],
+                        choices=["propagation", "energy", "szsz", "fused", "charges", "grouped", "fd"],
                         help="what to compile and time (each measurement chunk size compiles again: ~20 min at chi_T "
-                             "512); fused: energy and szsz as the block measures them (a dense plan with --mpo)")
+                             "512); fused: energy and szsz as the block measures them (a dense plan with --mpo); fd: the "
+                             "finite-difference energy against the production one (with energy before it)")
+    parser.add_argument("--fd-converters", nargs="*", default=["production", "qr", "exact"],
+                        choices=list(fd_energy.CONVERTERS),
+                        help="fd stage: the walker conversions (fd_energy.CONVERTERS; svd, the notebook's masked SVD, "
+                             "is batched by cuSOLVER only up to 32 x 32: slow at bond 64)")
+    parser.add_argument("--fd-eps", type=float, default=1.0e-4, help="fd stage: the FD step of the timed energies")
+    parser.add_argument("--fd-eps-scan", type=float, nargs="*", default=[1.0e-3, 1.0e-4, 1.0e-5, 1.0e-6],
+                        help="fd stage: the steps compared with the classical energy of the same converted walkers")
+    parser.add_argument("--fd-chunks", type=int, nargs="+", default=None,
+                        help="fd stage: walkers per FD chunk (3 conversions and 2-channel sweeps each; default "
+                             "--measure-chunks); the classical energies take the first --measure-chunks")
+    parser.add_argument("--fd-check-walkers", type=int, default=20,
+                        help="fd stage: the first walkers of the --fd-reference-chi reference")
+    parser.add_argument("--fd-reference-chi", type=int, default=0,
+                        help="fd stage: the exact converter's FD energy at this walker bond as the accuracy reference "
+                             "(0: none)")
+    parser.add_argument("--reference-bonds", type=int, nargs="*", default=[],
+                        help="fd stage: the classical energy through the hopping groups' MPOs (a sixth of the memory) "
+                             "with the discarded weight, and the FD energy, at these walker bonds on the first "
+                             "--fd-check-walkers walkers; the largest is the reference (reference_bonds)")
+    parser.add_argument("--reference-converters", nargs="*", default=["production"],
+                        choices=list(fd_energy.CONVERTERS),
+                        help="fd stage: the walker conversions of the reference FD passes (fd_energy.CONVERTERS: "
+                             "exact, jw gates and moves; svd, the notebook's sector SVD with QR moves); the classical "
+                             "references always convert as production")
+    parser.add_argument("--reference-fd-bonds", type=int, nargs="*", default=[],
+                        help="fd stage: the walker bonds of the reference FD passes (default: --reference-bonds)")
+    parser.add_argument("--tangent-weights", type=float, nargs="*", default=[],
+                        help="fd stage: the tangent energy (fd_energy.make_tangent_energy) with these weights of the "
+                             "derivative in the truncations, timed next to classical_production in the same chunks, "
+                             "and with --reference-bonds at --reference-tangent-bonds")
+    parser.add_argument("--reference-tangent-bonds", type=int, nargs="*", default=[],
+                        help="fd stage: the walker bonds of the reference tangent passes (default: --reference-fd-bonds,"
+                             " else --reference-bonds)")
+    parser.add_argument("--excitation-energy", action="store_true",
+                        help="fd stage: the excitation energy (fd_energy.make_excitation_energy), timed next to "
+                             "classical_production in the same chunks, and with --reference-bonds at "
+                             "--reference-excitation-bonds")
+    parser.add_argument("--reference-excitation-bonds", type=int, nargs="*", default=[],
+                        help="fd stage: the walker bonds of the reference excitation passes (default: "
+                             "--reference-fd-bonds, else --reference-bonds)")
+    parser.add_argument("--distinct-walkers", action="store_true",
+                        help="drop repeated walkers of the saved population (population control copies them) before "
+                             "taking the first --n-walkers")
+    parser.add_argument("--fd-sequential", action="store_true",
+                        help="fd stage: sweep W, W(+e), W(-e) and a chunk's walkers one at a time (a third of the "
+                             "memory; large --measure-chi)")
+    parser.add_argument("--fd-study", action="store_true",
+                        help="fd stage: why a few walkers' FD energies are far worse than the median's (fd_study: "
+                             "each walker's truncated overlap on a grid of steps, with every gate's Schmidt spectrum "
+                             "around its cut, on the first --fd-check-walkers)")
+    parser.add_argument("--study-bond", type=int, default=0, help="fd study: the walker bond (0: --measure-chi)")
+    parser.add_argument("--study-converter", default="exact", choices=list(fd_energy.CONVERTERS),
+                        help="fd study: the conversion (fd_energy.CONVERTERS; exact: no rounding noise)")
+    parser.add_argument("--study-reference", type=Path, nargs="*", default=[],
+                        help="fd study: --save-values files of reference runs on the same walkers (the same --walkers, "
+                             "--n-walkers, --distinct-walkers): their classical energy at the largest bond is the "
+                             "reference, and their FD energies at the study bond are checked against the scan's")
+    parser.add_argument("--study-grid", type=float, nargs=3, default=[-4.0, -2.0, 10.0],
+                        metavar=("LO", "HI", "PER_DECADE"),
+                        help="fd study: the steps |e| = 10^LO .. 10^HI (smaller FD steps than 1e-3 are hopeless)")
+    parser.add_argument("--study-steps", type=float, nargs="+", default=[1.0e-2, 1.0e-3],
+                        help="fd study: the FD steps reported and compared (nearest grid steps)")
+    parser.add_argument("--study-freeze-ties", type=float, nargs="*", default=[0.0, 0.05],
+                        help="fd study: one frozen-choice scan per value: the relative gap below which a near-tie "
+                             "inside a charge is dropped at e = 0 (0: none dropped; none: no frozen scan)")
+    parser.add_argument("--study-chunk", type=int, default=16, help="fd study: steps per scan call (memory)")
+    parser.add_argument("--study-window", type=int, default=8, help="fd study: Schmidt states kept either side of a cut")
+    parser.add_argument("--study-walkers", type=int, nargs="*", default=[],
+                        help="fd study: the walkers to show in detail (default: the 3 worst at --fd-eps, the median "
+                             "and the best one)")
+    parser.add_argument("--study-reference-bond", type=int, default=-1,
+                        help="fd study: the detailed walkers' scan at this bond too (-1: twice the study bond; 0: none)")
+    parser.add_argument("--study-reference-chunk", type=int, default=4,
+                        help="fd study: steps per scan call at --study-reference-bond")
+    parser.add_argument("--study-tie", type=float, default=1.0e-2,
+                        help="fd study: a relative gap at a cut below this counts as a near tie")
     parser.add_argument("--strict", action="store_true",
                         help="fail (nonzero exit) when a stage runs out of device memory instead of skipping it: a "
                              "feasibility test that later jobs can depend on (sbatch --dependency=afterok)")
@@ -972,15 +1707,26 @@ def main(argv=None):
         return
 
     h1 = hubbard_h1(args.side)
-    trial, htrial, nelec = load_trial(args.trial_file or TRIALS / f"dmrg_chi{args.chi}.npz", 90.0, h1=h1,
-                                      with_htrial=(not args.mpo) or args.compare_stored)
+    trial_path = args.trial_file or TRIALS / f"dmrg_chi{args.chi}.npz"
+    rotation = default_rotation(trial_path) if args.rotation is None else args.rotation
+    trial, htrial, nelec = load_trial(trial_path, rotation, h1=h1, with_htrial=(not args.mpo) or args.compare_stored)
+    stride = dense_engine.label_stride(trial.charge_arrays())
+    print(f"trial rotation {rotation:g} deg: labels {'(N_up, N_dn)' if rotation == 0 else 'N'}, dense trial blocks "
+          f"keyed by {'(N_up, N_dn), stride ' + str(stride) if stride > 1 else 'N'} (TROT_DENSE_LABELS="
+          f"{dense_engine.DENSE_LABELS})", flush=True)
+    if stride > 1 and {"charges", "grouped"} & set(args.stages):
+        raise SystemExit("the charges and grouped stages build the grouped kernels' arguments with number keys: run "
+                         "them with TROT_DENSE_LABELS=number (or a rotated trial)")
     print(f"device {jax.devices()[0].device_kind}; trial chi {args.chi}, walker bond {args.chi_w}, measurement bond "
           f"{args.measure_chi or args.chi_w}, energy dedup {engine.ENERGY_DEDUP}, measurement chunks "
           f"{args.measure_chunks}; walkers {args.walkers} (first {args.n_walkers}, measured "
           f"{args.measure_walkers or args.n_walkers}); TROT_RIGHT_ENVS={dense_engine.RIGHT_ENVS}, TROT_MPO_KERNEL="
           f"{dense_engine.MPO_KERNEL}, TROT_MEASURE_CONVERT_CHUNK={engine.MEASURE_CONVERT_CHUNK}, TROT_MEASURE_BARRIER="
           f"{int(engine.MEASURE_BARRIER)}, TROT_SZSZ_GROUP={dense_engine.SZSZ_GROUP}, "
-          f"TROT_TRIAL_GEMM={dense_engine.TRIAL_GEMM}, TROT_PROP_GEMM={dense_engine.PROP_GEMM}", flush=True)
+          f"TROT_TRIAL_GEMM={dense_engine.TRIAL_GEMM}, TROT_PROP_GEMM={dense_engine.PROP_GEMM}, TROT_CONTRACT="
+          f"{dense_engine.grouped_gemm.CONTRACT}, "
+          f"TROT_DENSE_FACTOR={dense_engine.DENSE_FACTOR or 'plan'}, TROT_DENSE_BLOCK={dense_engine.DENSE_BLOCK or 'spec'}, "
+          f"TROT_DENSE_BLOCK_SOLVER={dense_engine.DENSE_BLOCK_SOLVER or 'spec'}", flush=True)
     rows = []
     for kind in args.engines:
         print(f"== {kind} engine", flush=True)

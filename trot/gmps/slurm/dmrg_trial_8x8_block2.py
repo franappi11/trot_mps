@@ -26,7 +26,7 @@ START = Path(os.environ.get("START", "/mnt/ceph/users/fnappi/trot_trials/uhf_dmr
 N_THREADS = int(os.environ.get("OMP_NUM_THREADS", 4))
 SCRATCH = Path(os.environ.get("B2_SCRATCH") or os.environ.get("TMPDIR") or "/tmp") / f"block2_{os.environ.get('SLURM_JOB_ID', os.getpid())}"
 PHYSICAL = [(0, 0), (1, 0), (0, 1), (1, 1)]  # (n_up, n_dn) of the local states |0>, |up>, |dn>, |up dn>
-chi_max = 4096
+chi_max = 2048
 STACK_GB = int(os.environ.get("STACK_GB", 32))
 OUT = Path(os.environ.get("OUT", START.parent / f"dmrg_chi{chi_max}_from2048_block2.npz"))  # never the START file
 

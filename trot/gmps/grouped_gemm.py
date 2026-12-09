@@ -29,12 +29,15 @@ against _trial_apply and the alternatives (cuBLAS behind fixed caps: no faster; 
 rate, and the dense (rows, 4, D') output costs ~3 ms per 8x8 energy call to write, job 7372537).
 
 Further down, each with its own section: the fused kernel (fused_trial_apply, TROT_TRIAL_GEMM=fused), the walker
-contractions on label blocks (label_contract, blocked), the walker-first right environments' trial GEMM
-(summed_trial_apply, TROT_PROP_GEMM=grouped / envs) and the trial GEMM in cuBLAS through a custom call
-(sector_products, cublas_fused_apply; TROT_TRIAL_GEMM=cublas).
+contractions on label blocks (label_contract, blocked; contract_left_kron, the left ones in one pass,
+TROT_CONTRACT=kron), the walker-first right environments' trial GEMM (summed_trial_apply, TROT_PROP_GEMM=grouped /
+envs), the trial GEMM in cuBLAS through a custom call (sector_products, cublas_fused_apply; TROT_TRIAL_GEMM=cublas) and
+the propagation's trial GEMMs in cuBLAS (cublas_grouped_apply, mapped_products, cublas_summed_apply;
+TROT_PROP_GEMM=cublas).
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import math
 import os
@@ -50,6 +53,47 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 
 N_PHYSICAL = (0, 1, 1, 2)  # electrons of the local states p = n_alpha + 2 n_beta (as dense_engine, which imports this)
+
+
+# The kernels' float32 dots (TROT_MEASURE_PRECISION, trot.meas.mps; 2026-11-23, experimental). float64 dots take no
+# precision argument, as before. A float32 dot takes the mode set while it is traced (dot_precision_mode): "f32" IEEE
+# float32 products (Triton's FMA path), "tf32x3" three TF32 tensor-core products per product (Triton's tf32x3, about
+# float32's accuracy), "tf32" one (a 10-bit mantissa). On the H100 float32 FMA and the float64 tensor cores both peak
+# at 67 TFLOP/s; TF32 tensor cores at ~495.
+DOT_MODES = ("f32", "tf32x3", "tf32")
+_DOT_MODE = ["f32"]
+
+
+@contextlib.contextmanager
+def dot_precision_mode(mode):
+    """While tracing: the float32 dots of the kernels traced inside take mode's precision (one of DOT_MODES)."""
+    if mode not in DOT_MODES:
+        raise ValueError(f"float32 dot mode must be one of {DOT_MODES}, not {mode!r}")
+    _DOT_MODE.append(mode)
+    try:
+        yield
+    finally:
+        _DOT_MODE.pop()
+
+
+def dot_precision(dtype):
+    """A kernel dot's precision argument for operands of this dtype: None unless float32 (then dot_precision_mode's)."""
+    if jnp.dtype(dtype) != jnp.float32:
+        return None
+    mode = _DOT_MODE[-1]
+    if mode == "f32":
+        return lax.Precision.HIGHEST
+    return lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if mode == "tf32x3" else lax.DotAlgorithmPreset.TF32_TF32_F32
+
+
+# Pair keys (dense_engine.sector_layout with TROT_DENSE_LABELS=pair, a trial with (N_up, N_dn) labels): a sector's
+# "electron number" N below is then the key N_up stride + N_dn, the alpha labels come in times the stride
+# (dense_engine.keyed_labels) and every alpha step is stride instead of 1 (FusedSpec.alpha_stride: the fused kernel's
+# n(p), the alpha label contractions' sigma). Everything else is the same additive arithmetic on the keys.
+def physical_keys(stride=1) -> np.ndarray:
+    """The key each local state p = n_alpha + 2 n_beta adds: n_alpha stride + n_beta (N_PHYSICAL for stride 1)."""
+    stride = int(stride)
+    return np.array([0, stride, 1, stride + 1], np.int64)
 
 # Tiles of the GPU kernels: R rows of one sector, BN output columns, BK of the sector's columns per step. Powers of 2
 # (Triton); a float64 dot needs R >= 16, BN >= 8, BK >= 16. TILE_ROWS: multiply_adds' default row tile.
@@ -82,6 +126,15 @@ CONTRACT_TILE = _tile("TROT_TILE_CONTRACT", (16, 16, 64, 4, 3))
 SUMMED_TILE = _tile("TROT_TILE_SUMMED", (64, 32, 128, 8, 2))
 EPILOGUE_TILE = _tile("TROT_TILE_EPILOGUE", (32, 16, 128, 4, 2))
 KINDS = ("grouped", "fused", "summed", "epilogue")  # the kernels with a large-row tile of their own
+# The left walker contractions (contract_left: the energy step and szsz's left transfer) in two passes, alpha then
+# beta through an intermediate H ("split", label_contract twice), or in one ("kron", contract_left_kron: H never
+# written). Both are memory-bound: on the 8x8 at chi_T 2048 and walker bond 64 the two passes take 4.1 ms (job
+# 7390780) against about 1.5 ms of reading Y and writing H and E at the H100's bandwidth; one pass reads Y and writes E
+# only. KRON_TILE: (R_A, R_B, BK, BN, num_warps, num_stages), R_A alpha targets and R_B beta targets per block (R_B
+# accumulators of (R_A, BN)), BK alpha sources per step; TROT_TILE_KRON = "16,16,16,16,4,2". Not timed yet.
+CONTRACT = os.environ.get("TROT_CONTRACT", "split")
+CONTRACTS = ("split", "kron")
+KRON_TILE = _tile("TROT_TILE_KRON", (16, 16, 16, 16, 4, 2))
 
 
 def tile_for(rows, kind="grouped") -> dict:
@@ -159,7 +212,8 @@ class FusedSpec(NamedTuple):
     top, all static. Per input sector s and physical state q (the trial's): piece_off[4 s + q] the column offset of q's
     target block in s's block (-1: none) and piece_target[4 s + q] that target's index among the output bond's sectors;
     out_start, out_width those sectors' columns of the output bond (d_out in all); in_index[N - n_lo] the input sector
-    of electron number N, out_index[N - out_lo] the output sector (-1: none)."""
+    of electron number N, out_index[N - out_lo] the output sector (-1: none). alpha_stride: what one alpha electron
+    adds to a key (1: keys are electron numbers; pair keys N_up stride + N_dn: the stride)."""
     trial: TrialSpec
     piece_off: tuple
     piece_target: tuple
@@ -170,6 +224,7 @@ class FusedSpec(NamedTuple):
     in_index: tuple
     out_lo: int
     out_index: tuple
+    alpha_stride: int = 1
 
 
 def _number_index(N):
@@ -180,9 +235,9 @@ def _number_index(N):
     return int(lo), tuple(int(x) for x in index)
 
 
-def fused_spec(entries, out_widths, in_sectors, out_sectors) -> FusedSpec:
+def fused_spec(entries, out_widths, in_sectors, out_sectors, alpha_stride=1) -> FusedSpec:
     """The FusedSpec of a site's entries in one direction (arguments as trial_spec; out_sectors the output bond's
-    (N, start, stop))."""
+    (N, start, stop); alpha_stride the layout's key stride, 1 for electron numbers)."""
     trial = trial_spec(entries, out_widths, in_sectors)
     G = len(trial.N)
     offset, target = np.full((G, 4), -1), np.full((G, 4), -1)
@@ -194,7 +249,7 @@ def fused_spec(entries, out_widths, in_sectors, out_sectors) -> FusedSpec:
     starts = np.concatenate(([0], np.cumsum(out_widths)))[:-1]
     return FusedSpec(trial, tuple(int(x) for x in offset.ravel()), tuple(int(x) for x in target.ravel()),
                      tuple(int(x) for x in starts), tuple(int(x) for x in out_widths), int(sum(out_widths)), n_lo,
-                     in_index, out_lo, out_index)
+                     in_index, out_lo, out_index, int(alpha_stride))
 
 
 class SummedSpec(NamedTuple):
@@ -260,7 +315,8 @@ def layout_specs(layout, direction, fused=False):
         else:
             args = [(site.backward, site.left_widths, layout.sectors[i + 1], layout.sectors[i])
                     for i, site in enumerate(layout.sites)]
-        cached[1][key] = tuple(fused_spec(*a) if fused else trial_spec(*a[:3]) for a in args)
+        stride = int(getattr(layout, "stride", 1))  # pair keys (dense_engine.sector_layout)
+        cached[1][key] = tuple(fused_spec(*a, alpha_stride=stride) if fused else trial_spec(*a[:3]) for a in args)
     return cached[1][key]
 
 
@@ -270,13 +326,14 @@ def pack_blocks(matrices):
     return jnp.concatenate([jnp.ravel(W) for W in matrices])
 
 
-def mpo_channel_offsets(gathers) -> list:
+def mpo_channel_offsets(gathers, stride=1) -> list:
     """Per bond of mpo_contract's environments (a, b, w, t) the electron-number offset of each channel w, in the
     environments' channel order: E[a, b, w, t] can be nonzero only if N(t) = n_a + n_b + offset[w]. From the sites'
     MpoGather (dense_engine.mpo_gathers): output channel j at walker state p takes the columns 4 w + q, so
     offset_j = offset_w + n(q) - n(p), the same for all its terms (raises otherwise; a channel without terms is zero
-    and gets 0). channel_offsets gives the same inside traced code."""
-    n = np.asarray(N_PHYSICAL)
+    and gets 0). channel_offsets gives the same inside traced code. stride > 1: the offsets in pair keys,
+    dN_up stride + dN_dn (n(p) = physical_keys(stride))."""
+    n = physical_keys(stride)
     offsets = [np.zeros(1, np.int64)]
     for site, gather in enumerate(gathers):
         single_src, single_coef, multi_src, multi_coef = (np.asarray(a) for a in gather)
@@ -295,11 +352,11 @@ def mpo_channel_offsets(gathers) -> list:
     return offsets
 
 
-def channel_offsets(gather, previous):
+def channel_offsets(gather, previous, stride=1):
     """One step of mpo_channel_offsets in traced code: the electron-number offsets of the channels after a site, from
     its MpoGather (device arrays) and the offsets of the channels before it, each channel's from its first term (a
-    channel without terms gets previous[0] + 0: it is zero everywhere)."""
-    n = jnp.asarray(N_PHYSICAL, jnp.int32)
+    channel without terms gets previous[0] + 0: it is zero everywhere). stride: as mpo_channel_offsets'."""
+    n = jnp.asarray(physical_keys(stride), jnp.int32)
     previous = jnp.asarray(previous, jnp.int32)
     out = []
     for src, coef, n_out in ((gather.single_src, gather.single_coef, gather.single_src.shape[-1]),
@@ -381,7 +438,7 @@ def _kernel(tile_sector, tile_row0, tile_rows, perm, start, width, ncols, w_off,
             xa = plgpu.load(x.at[jnp.where(x_ok, rows[:, None] * in_cols + x0 + k[None, :], 0)], mask=x_ok, other=0.0)
             w_ok = k_ok[:, None] & col_ok[None, :]
             wb = plgpu.load(w.at[jnp.where(w_ok, w0 + k[:, None] * n_cols + j[None, :], 0)], mask=w_ok, other=0.0)
-            return acc + jnp.dot(xa, wb, preferred_element_type=acc.dtype)
+            return acc + jnp.dot(xa, wb, preferred_element_type=acc.dtype, precision=dot_precision(xa.dtype))
 
         acc = lax.fori_loop(0, lax.div(k_end + BK - 1, jnp.asarray(BK, k_end.dtype)), step,
                             jnp.zeros((R, BN), z.dtype))
@@ -520,7 +577,7 @@ def _summed_kernel(tile_sector, tile_row0, tile_rows, perm, out_start, out_width
             xa = plgpu.load(x.at[jnp.where(x_ok, base[:, None] + offset[None, :], 0)], mask=x_ok, other=0.0)
             w_ok = k_ok[:, None] & col_ok[None, :]
             wb = plgpu.load(w.at[jnp.where(w_ok, w0 + k[:, None] * width + j[None, :], 0)], mask=w_ok, other=0.0)
-            return acc + jnp.dot(xa, wb, preferred_element_type=acc.dtype)
+            return acc + jnp.dot(xa, wb, preferred_element_type=acc.dtype, precision=dot_precision(xa.dtype))
 
         acc = lax.fori_loop(0, lax.div(k_end + BK - 1, jnp.asarray(BK, k_end.dtype)), step,
                             jnp.zeros((R, BN), z.dtype))
@@ -666,7 +723,7 @@ def _rem(a, b):
 def _fused_kernel(tile_group, tile_row0, tile_rows, perm, off_in, off_out, term_count, term_src, term_coef, signs,
                   in_index, start, width, w_off, ncols, piece_off, out_index, out_start, out_width, x, w, *refs,
                   R, BK, BN, Dw, Dv, Kmax, d_first, d_second, in_cols, d_out, n_lo, n_index, out_lo, n_out_index,
-                  layout, signed, fill, products, trash):
+                  layout, signed, fill, products, trash, stride=1):
     """One program: tile t = program_id(0) of walker pairs (first, second) with one label sum M, output
     pv = program_id(1) = p Dv + v, output columns [BN c, BN (c + 1)) of its sector (c = program_id(2)). The output
     sector is that of M + off_out[v] + n(p) ("left": the next bond; "right" walks backwards: M + off_out[v] - n(p)),
@@ -689,7 +746,9 @@ def _fused_kernel(tile_group, tile_row0, tile_rows, perm, off_in, off_out, term_
         N = M + off_in[_div(src, 4)] - n_lo
         return jnp.where((N >= 0) & (N < n_index), in_index[jnp.clip(N, 0, n_index - 1)], -1)
 
-    N_out = M + off_out[v] + (i + jb if layout == "left" else -(i + jb)) - out_lo
+    # the key the physical state adds (its electron number for stride 1, traced as before: the same compiled kernel)
+    n_p = i + jb if stride == 1 else i * stride + jb
+    N_out = M + off_out[v] + (n_p if layout == "left" else -n_p) - out_lo
     k_out = jnp.where((N_out >= 0) & (N_out < n_out_index), out_index[jnp.clip(N_out, 0, n_out_index - 1)], -1)
     w_out = out_width[jnp.maximum(k_out, 0)]
     active = (n_rows > 0) & (k_out >= 0) & (c * BN < w_out)
@@ -724,7 +783,7 @@ def _fused_kernel(tile_group, tile_row0, tile_rows, perm, off_in, off_out, term_
                 w_ok = k_ok[:, None] & col_ok[None, :]
                 wb = plgpu.load(w.at[jnp.where(w_ok, w0 + k[:, None] * n_cols + off + j[None, :], 0)], mask=w_ok,
                                 other=0.0)
-                return part + jnp.dot(xa, wb, preferred_element_type=part.dtype)
+                return part + jnp.dot(xa, wb, preferred_element_type=part.dtype, precision=dot_precision(xa.dtype))
 
             steps = jnp.where((s >= 0) & (off >= 0), lax.div(k_end + BK - 1, jnp.asarray(BK, k_end.dtype)), 0)
             return acc + coef * lax.fori_loop(0, steps, step, jnp.zeros((R, BN), z.dtype))
@@ -818,7 +877,8 @@ def _fused_call(X, w, products, n_first, n_second, offsets, terms, signs, fspec:
     kernel = partial(_fused_kernel, R=R, BK=BK, BN=BN, Dw=Dw, Dv=Dv, Kmax=Kmax, d_first=d_first, d_second=d_second,
                      in_cols=in_cols, d_out=fspec.d_out, n_lo=fspec.n_lo, n_index=len(fspec.in_index),
                      out_lo=fspec.out_lo, n_out_index=len(fspec.out_index), layout=layout, signed=signed,
-                     fill=bool(fill), products=bool(products), trash=size if extra else 0)
+                     fill=bool(fill), products=bool(products), trash=size if extra else 0,
+                     stride=int(fspec.alpha_stride))
     options = {} if interpret else dict(compiler_params=plgpu.CompilerParams(num_warps=num_warps,
                                                                              num_stages=num_stages))
     z = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((size + extra,), X.dtype),
@@ -845,7 +905,18 @@ def _fused_call(X, w, products, n_first, n_second, offsets, terms, signs, fspec:
 CUBLAS_LIB = os.environ.get("TROT_CUBLAS_LIB",
                             str(Path(__file__).resolve().parent / "cublas_ext" / "libtrot_sector_products.so"))
 _FFI_TARGET = "trot_sector_products"
-_FFI = {}  # the loaded library once its target is registered
+_FFI_MAPPED = "trot_mapped_products"  # the mapped variant (mapped_products)
+_FFI_TARGET_GROUPED = "trot_sector_products_grouped"
+_FFI_MAPPED_GROUPED = "trot_mapped_products_grouped"
+_FFI = {}  # the loaded library once its targets are registered
+# TROT_CUBLAS_GROUPED (default 1 since 2026-11-20; 0: one gather and one DGEMM per product): sector_products and
+# mapped_products through the library's grouped handlers, the same products in two launches per call (one gather for
+# every (walker, sector) product's rows, one cublasDgemmGroupedBatched). With pair keys the 8x8 measurement's
+# per-sector launches were ~5 us kernels with the GPU idle 40% of their time (profile 7506482); with the grouped
+# handlers (and TROT_FIELD_COMPACT, TROT_SZSZ_FILL=0) the 8x8 block went 455 -> 330 s, energies identical (job
+# 7509621), the cuBLAS measurement as fast as the Pallas one (7509622). Needs the library built on or after 2026-11-19
+# (TrotSectorProductsGrouped; an older one: an error naming cublas_ext/build.sh).
+CUBLAS_GROUPED = os.environ.get("TROT_CUBLAS_GROUPED", "1") == "1"
 
 
 def cublas_available() -> bool:
@@ -861,7 +932,28 @@ def _register_ffi():
                            "trot/gmps/cublas_ext/build.sh, see there), or set TROT_CUBLAS_LIB")
     library = ctypes.cdll.LoadLibrary(CUBLAS_LIB)
     jax.ffi.register_ffi_target(_FFI_TARGET, jax.ffi.pycapsule(library.TrotSectorProducts), platform="CUDA")
+    if hasattr(library, "TrotMappedProducts"):  # a library built before 2026-11-03 lacks it (mapped_products says so)
+        jax.ffi.register_ffi_target(_FFI_MAPPED, jax.ffi.pycapsule(library.TrotMappedProducts), platform="CUDA")
+        _FFI["mapped"] = True
+    if hasattr(library, "TrotSectorProductsGrouped"):  # built on or after 2026-11-19 (CUBLAS_GROUPED)
+        jax.ffi.register_ffi_target(_FFI_TARGET_GROUPED, jax.ffi.pycapsule(library.TrotSectorProductsGrouped),
+                                    platform="CUDA")
+        jax.ffi.register_ffi_target(_FFI_MAPPED_GROUPED, jax.ffi.pycapsule(library.TrotMappedProductsGrouped),
+                                    platform="CUDA")
+        _FFI["grouped"] = True
     _FFI["library"] = library
+
+
+def _grouped_target(grouped, plain, target):
+    """The custom call's target: the grouped handler with grouped (default CUBLAS_GROUPED), which a library built
+    before 2026-11-19 lacks (an error naming the build script), else the per-sector one."""
+    grouped = CUBLAS_GROUPED if grouped is None else bool(grouped)
+    if not grouped:
+        return plain
+    if "grouped" not in _FFI:
+        raise RuntimeError(f"{CUBLAS_LIB} has no grouped handlers (TROT_CUBLAS_GROUPED=1): rebuild it (sbatch "
+                           "trot/gmps/cublas_ext/build.sh)")
+    return target
 
 
 def sector_order(n_first, n_second, spec: TrialSpec, offsets, members):
@@ -876,12 +968,13 @@ def sector_order(n_first, n_second, spec: TrialSpec, offsets, members):
     return perm, counts, positions
 
 
-def sector_products(X, perm, counts, spec: TrialSpec, packed, use_ffi=None):
+def sector_products(X, perm, counts, spec: TrialSpec, packed, use_ffi=None, grouped=None):
     """The trial GEMM's products by sector: X (rows, Dt), perm (rows,) the rows sorted by sector (stable, the rows in
     no sector last), counts (G,) the rows of each sector, spec and packed the site's (TrialSpec, pack_blocks). Returns
     Z (rows, ldz), ldz = max(spec.ncols): for position i of sector s's rows, Z[i, :ncols_s] = X[perm[i], start_s :
     start_s + width_s] @ W_s; every other entry undefined. use_ffi: the cuBLAS custom call (the default on a GPU; it
-    needs the built library) or XLA's dense GEMMs (the default elsewhere). vmap: one call for all walkers (expand_dims).
+    needs the built library) or XLA's dense GEMMs (the default elsewhere). grouped: the call's grouped handler (default
+    CUBLAS_GROUPED; the same products). vmap: one call for all walkers (expand_dims).
     With "sequential" (a while loop of one call per walker) the 8x8 measurement asked XLA for a 90.75 GiB temp buffer
     (job 7390782, out of memory; the Triton path peaks at 62.8 GB, 7390781): the loop and its copies are the suspected
     cause, not confirmed."""
@@ -890,8 +983,9 @@ def sector_products(X, perm, counts, spec: TrialSpec, packed, use_ffi=None):
     if not use_ffi or not spec.N:
         return _sector_products_reference(X, perm, counts, spec, packed, ldz)
     _register_ffi()
+    target = _grouped_target(grouped, _FFI_TARGET, _FFI_TARGET_GROUPED)
     table = lambda values: np.asarray(values, np.int64)
-    call = jax.ffi.ffi_call(_FFI_TARGET, jax.ShapeDtypeStruct((X.shape[0], ldz), X.dtype), vmap_method="expand_dims")
+    call = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct((X.shape[0], ldz), X.dtype), vmap_method="expand_dims")
     return call(X, perm.astype(jnp.int64), counts.astype(jnp.int64), packed, start=table(spec.start),
                 width=table(spec.width), ncols=table(spec.ncols), w_off=table(spec.w_off),
                 in_cols=np.int64(spec.in_cols), ldz=np.int64(ldz))
@@ -931,6 +1025,167 @@ def cublas_fused_apply(X, n_first, n_second, offsets, terms, signs, fspec: Fused
     return products_fused_apply(Z, positions, n_first, n_second, offsets, terms, signs, fspec, n_groups=n_groups,
                                 layout=layout, offsets_out=offsets_out, fill=fill, R=R, BN=BN, num_warps=num_warps,
                                 num_stages=num_stages, interpret=interpret)
+
+
+# ============================================================================
+# The propagation's trial GEMMs in cuBLAS (TROT_PROP_GEMM=cublas)
+# ============================================================================
+#
+# The propagation's trial GEMMs at walker bond 16 have a few dozen rows per sector and walker; pooled over the walkers
+# (as grouped_trial_apply and summed_trial_apply do under vmap) a sector has thousands, which cuBLAS multiplies at about
+# twice Triton's float64 rate (job 7372537). cublas_grouped_apply is grouped_trial_apply's drop-in (the field sweep, the
+# trial-first right environments): sector_products on the pooled rows, then each row's products put into its sector's
+# columns of the (rows, 4, D') output. cublas_summed_apply is summed_trial_apply's (the walker-first right
+# environments): the operand (a, n_alpha, b, n_beta, t') is read in place through a column map, so its rows are
+# gathered by mapped_products (a second handler of the same library) instead of sliced.
+
+def _sorted_rows(g, G):
+    """(perm, counts, positions) of rows labelled g (G: none): sector_order's, from the labels themselves."""
+    perm = jnp.argsort(g, stable=True)
+    counts = jnp.bincount(g, length=G + 1)[:G]
+    positions = jnp.zeros(g.shape[0], perm.dtype).at[perm].set(jnp.arange(g.shape[0], dtype=perm.dtype))
+    return perm, counts, positions
+
+
+def _block_columns(spec: TrialSpec):
+    """(G + 1, out_cols) int32: for sector s and output column c of the flat (4 D') output, the column of s's block
+    that lands there (cmap inverted), -1 where none does; row G (rows in no sector) all -1."""
+    table = np.full((len(spec.N) + 1, spec.out_cols), -1, np.int32)
+    cmap = np.asarray(spec.cmap, np.int64)
+    for s, (c_off, ncols) in enumerate(zip(spec.c_off, spec.ncols)):
+        table[s, cmap[c_off:c_off + ncols]] = np.arange(ncols)
+    return table
+
+
+def cublas_grouped_apply(X, g, spec: TrialSpec, packed, use_ffi=None):
+    """grouped_trial_apply(X, g, spec, packed) with the products from sector_products: X (rows, Dt), g (rows,) the rows'
+    sectors. Returns (rows, 4, D') like _trial_apply, zeros outside each row's sector's columns. Under vmap the
+    walkers' rows are pooled into one call (_pooled); spec and packed shared. use_ffi: sector_products'."""
+    return _pooled(lambda X, g, packed: _cublas_grouped(X, g, spec, packed, use_ffi))(X, g, packed)
+
+
+def _cublas_grouped(X, g, spec: TrialSpec, packed, use_ffi):
+    rows = X.shape[0]
+    if X.shape[1] != spec.in_cols:
+        raise ValueError(f"X has {X.shape[1]} columns, the spec's bond {spec.in_cols}")
+    if not spec.N or not X.size:
+        return _zeros_after(X, rows * spec.out_cols).reshape(rows, 4, spec.out_cols // 4)
+    perm, counts, positions = _sorted_rows(g, len(spec.N))
+    Z = sector_products(X, perm, counts, spec, packed, use_ffi)[positions]  # row r's products, in its row
+    column = jnp.asarray(_block_columns(spec))[g]  # (rows, out_cols)
+    out = jnp.where(column >= 0, jnp.take_along_axis(Z, jnp.maximum(column, 0), axis=1), 0.0)
+    return out.reshape(rows, 4, spec.out_cols // 4)
+
+
+def compact_columns(entries, n_sectors, w_out):
+    """(G + 1, 4 w_out) int32 for compact_grouped_apply: for the trial sector s (a SiteLayout forward entry
+    (start, stop, cols), in TrialSpec order), physical state p and column u < the width of p's target sector, the
+    column of s's products holding it (the block's columns are the target sectors side by side, cols' offsets);
+    -1 where p has no target, past the target's width, and in row G (rows in no sector)."""
+    table = np.full((n_sectors + 1, 4 * w_out), -1, np.int32)
+    for s, (_, _, cols) in enumerate(entries):
+        for p, _, offset, width in cols:
+            table[s, p * w_out:p * w_out + width] = offset + np.arange(width)
+    return table
+
+
+def compact_grouped_apply(X, g, spec: TrialSpec, packed, columns, use_ffi=None, grouped=None):
+    """cublas_grouped_apply with both sides sector-relative (dense_engine's compact field sweep): X (rows, W_in) holds
+    row r's entries of its own trial sector from column 0 (spec's start all 0, in_cols W_in, the bond's widest
+    sector), columns = compact_columns(...) of the site. Returns (rows, 4, w_out): row r's products for the physical
+    state p in the columns u of p's target sector from 0, zeros past it, where p has no target and for rows in no
+    sector. The same products as cublas_grouped_apply's (the target sector's columns, moved to 0). Under vmap the
+    walkers' rows are pooled into one call (_pooled). use_ffi, grouped: sector_products'."""
+    return _pooled(lambda X, g, packed: _compact_grouped(X, g, spec, packed, columns, use_ffi, grouped))(X, g, packed)
+
+
+def _compact_grouped(X, g, spec: TrialSpec, packed, columns, use_ffi, grouped):
+    rows = X.shape[0]
+    w_out = columns.shape[1] // 4
+    if X.shape[1] != spec.in_cols:
+        raise ValueError(f"X has {X.shape[1]} columns, the compact spec's {spec.in_cols}")
+    if not spec.N or not X.size:
+        return _zeros_after(X, rows * 4 * w_out).reshape(rows, 4, w_out)
+    perm, counts, positions = _sorted_rows(g, len(spec.N))
+    Z = sector_products(X, perm, counts, spec, packed, use_ffi, grouped)[positions]  # row r's products, in its row
+    column = jnp.asarray(columns)[g]  # (rows, 4 w_out)
+    out = jnp.where(column >= 0, jnp.take_along_axis(Z, jnp.maximum(column, 0), axis=1), 0.0)
+    return out.reshape(rows, 4, w_out)
+
+
+def mapped_products(x, row_base, perm, counts, colmap, kdim, k_off, ncols, w_off, packed, ldz, use_ffi=None,
+                    grouped=None):
+    """sector_products with gathered rows: row r's inner entries are x.ravel()[row_base[r] + colmap[k_off[s] + k]],
+    k < kdim[s], for the sector s it is sorted into (perm (rows,) the rows by sector, the rows in no sector last;
+    counts (G,)), times block s (kdim[s], ncols[s]) at w_off[s] in packed. Returns Z (rows, ldz): position i of sector
+    s's rows holds Z[i, :ncols[s]]; every other entry undefined. kdim, k_off, ncols, w_off static, colmap a static
+    int array. use_ffi: the custom call TrotMappedProducts (the default on a GPU) or XLA's GEMMs; grouped: its grouped
+    handler (default CUBLAS_GROUPED)."""
+    rows = perm.shape[0]
+    use_ffi = jax.default_backend() == "gpu" if use_ffi is None else bool(use_ffi)
+    if not use_ffi or not kdim:
+        return _mapped_products_reference(x, row_base, perm, counts, colmap, kdim, k_off, ncols, w_off, packed, ldz)
+    _register_ffi()
+    if "mapped" not in _FFI:
+        raise RuntimeError(f"{CUBLAS_LIB} has no TrotMappedProducts: rebuild it (sbatch trot/gmps/cublas_ext/build.sh)")
+    target = _grouped_target(grouped, _FFI_MAPPED, _FFI_MAPPED_GROUPED)
+    table = lambda values: np.asarray(values, np.int64)
+    call = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct((rows, ldz), x.dtype), vmap_method="sequential")
+    return call(x.reshape(-1), row_base.astype(jnp.int64), perm.astype(jnp.int64), counts.astype(jnp.int64),
+                jnp.asarray(np.asarray(colmap, np.int64)), packed, kdim=table(kdim), k_off=table(k_off),
+                ncols=table(ncols), w_off=table(w_off), ldz=np.int64(ldz))
+
+
+def _mapped_products_reference(x, row_base, perm, counts, colmap, kdim, k_off, ncols, w_off, packed, ldz):
+    """mapped_products with XLA's GEMMs on every row (each sector's block times all rows' gathered entries, kept where
+    the position is the sector's); positions of no sector are zero."""
+    rows = perm.shape[0]
+    sector = jnp.searchsorted(jnp.cumsum(counts), jnp.arange(rows), side="right")
+    flat, base = x.reshape(-1), row_base[perm]
+    colmap = np.asarray(colmap, np.int64)
+    Z = jnp.zeros((rows, ldz), x.dtype)
+    for s, (K, off, n, w0) in enumerate(zip(kdim, k_off, ncols, w_off)):
+        if not n:
+            continue
+        if K:
+            W = packed[w0:w0 + K * n].reshape(K, n)
+            P = flat[base[:, None] + jnp.asarray(colmap[off:off + K])[None, :]] @ W
+        else:
+            P = jnp.zeros((rows, n), x.dtype)
+        Z = jnp.where((sector == s)[:, None], jnp.pad(P, ((0, 0), (0, ldz - n))), Z)
+    return Z
+
+
+def cublas_summed_apply(X, g, sspec: SummedSpec, packed, use_ffi=None):
+    """summed_trial_apply(X, g, sspec, packed) with the products from mapped_products: X (Da, 2, Db, 2, Dt') the
+    walker-first operand, g (Da Db,) the rows' left sectors, packed = pack_blocks([W.T for W in forward blocks]).
+    Returns (Da Db, Dt), zeros outside each row's sector. Under vmap the walkers are pooled (Da absorbs them, as in
+    summed_trial_apply). use_ffi: mapped_products'."""
+    return _pooled(lambda X, g, packed: _cublas_summed(X, g, sspec, packed, use_ffi))(X, g, packed)
+
+
+def _cublas_summed(X, g, sspec: SummedSpec, packed, use_ffi):
+    Da, _, Db, _, d_right = X.shape
+    rows = Da * Db
+    if 4 * d_right != sspec.in_cols:
+        raise ValueError(f"X has right bond {d_right}, the spec's {sspec.in_cols // 4}")
+    if not sspec.N or not sspec.kmap or not X.size:
+        return jnp.zeros((rows, sspec.out_cols), X.dtype)
+    perm, counts, positions = _sorted_rows(g, len(sspec.N))
+    r = jnp.arange(rows, dtype=jnp.int64)
+    row_base = (r // Db) * (2 * Db * 2 * d_right) + (r % Db) * (2 * d_right)  # row (a, b) of (a, ., b, ., t')
+    kmap = np.asarray(sspec.kmap, np.int64)
+    p, tp = kmap // d_right, kmap % d_right
+    colmap = (p % 2) * (Db * 2 * d_right) + (p // 2) * d_right + tp  # (n_alpha, n_beta, t') from the row's start
+    ldz = max(sspec.out_width)
+    Z = mapped_products(X, row_base, perm, counts, colmap, sspec.K, sspec.k_off, sspec.out_width, sspec.w_off, packed,
+                        ldz, use_ffi)[positions]
+    sector = np.full(sspec.out_cols, -1, np.int32)  # -1: a left sector without a block (no row is in it)
+    within = np.zeros(sspec.out_cols, np.int64)
+    for s, (start, width) in enumerate(zip(sspec.out_start, sspec.out_width)):
+        sector[start:start + width] = s
+        within[start:start + width] = np.arange(width)
+    return jnp.where(jnp.asarray(sector)[None, :] == g[:, None], Z[:, jnp.asarray(within)], 0.0)
 
 
 # ============================================================================
@@ -988,7 +1243,11 @@ def _label_contract_kernel(n_groups, g_label, dst_perm, dst_first, dst_count, sr
     S_x, S_s, S_1, S_2, S_3 = in_strides
     T_x, T_s, T_1, T_2, T_3 = out_strides
     U_x, U_s, U_d = w_strides
-    r, c = pl.program_id(0), pl.program_id(1)
+    # r in int64 (program_id is int32): r1 S_1 reaches the operand's size, and past 2^31 entries the int32 product
+    # wrapped and the program read (or wrote) far outside its rows. 8x8 at walker bond 128, chi_T 2048, MPO bond 34:
+    # contract_left_beta's H has 2.3e9 entries, rows a2 >= 121 read garbage, all local energies wrong (r8_m128
+    # 7533941, r8_m128e 7534601, r8_m128b 7538328); bond 96 stays below (1.3e9). The perms are int64 already.
+    r, c = pl.program_id(0).astype(jnp.int64), pl.program_id(1)
     r1, r23 = _div(r, D2 * D3), _rem(r, D2 * D3)
     r2, r3 = _div(r23, D3), _rem(r23, D3)
     rest = lab1[r1] + c2 * r2 + lab3[r3]
@@ -1030,9 +1289,11 @@ def _label_contract_kernel(n_groups, g_label, dst_perm, dst_first, dst_count, sr
                                                    + cols[None, :], 0)], mask=i_ok, other=0.0)  # (BK, BN)
                     if not keep_s:
                         return (accs[0] + lax.dot_general(ws, xi, (((0,), (0,)), ((), ())),
+                                                          precision=dot_precision(ws.dtype),
                                                           preferred_element_type=accs[0].dtype),)
                     return tuple(accs[b] + lax.dot_general(jnp.where((s == b)[:, None], ws, 0.0), xi,
                                                            (((0,), (0,)), ((), ())),
+                                                           precision=dot_precision(ws.dtype),
                                                            preferred_element_type=accs[b].dtype) for b in range(2))
 
                 accs = lax.fori_loop(0, lax.div(n_src + BK - 1, jnp.asarray(BK, n_src.dtype)), step,
@@ -1099,7 +1360,11 @@ def contract_left(Y, A, B, n_a, n_b, n_a2, n_b2, offsets_out, fspec: FusedSpec, 
     undressed walker tensors, labels of a, b on the site's left bond and a2, b2 on its right, offsets_out the channels'
     (None: 0). Returns (Da2, Db2, Dv, Dt), zeros outside the rows' sectors, as tensordot(A, Y) and the beta
     dot_general give it; without fill those entries are undefined (for a next fused kernel, which reads nothing
-    else)."""
+    else). CONTRACT (TROT_CONTRACT) "kron": in one pass (contract_left_kron)."""
+    if CONTRACT not in CONTRACTS:
+        raise ValueError(f"TROT_CONTRACT must be one of {CONTRACTS}, not {CONTRACT!r}")
+    if CONTRACT == "kron":
+        return contract_left_kron(Y, A, B, n_a, n_b, n_a2, n_b2, offsets_out, fspec, fill)
     H = contract_left_alpha(Y, A, n_a, n_b, n_a2, offsets_out, fspec)
     return contract_left_beta(H, B, n_b, n_a2, n_b2, offsets_out, fspec, fill)
 
@@ -1110,7 +1375,7 @@ def contract_left_alpha(Y, A, n_a, n_b, n_a2, offsets_out, fspec: FusedSpec):
     _, _, Db, _, Dv, Dt = Y.shape
     Da2 = A.shape[2]
     off = jnp.zeros(Dv, jnp.int32) if offsets_out is None else jnp.asarray(offsets_out, jnp.int32)
-    H = label_contract(Y, A, n_a, n_a2, 1, (Db, 2, Dv), n_b, 1, off, None, fspec,
+    H = label_contract(Y, A, n_a, n_a2, fspec.alpha_stride, (Db, 2, Dv), n_b, 1, off, None, fspec,
                        in_strides=(2 * Db * 2 * Dv * Dt, Db * 2 * Dv * Dt, 2 * Dv * Dt, Dv * Dt, Dt),
                        out_strides=(Db * 2 * Dv * Dt, 0, 2 * Dv * Dt, Dv * Dt, Dt), w_strides=(2 * Da2, Da2, 1),
                        out_size=Da2 * Db * 2 * Dv * Dt, fill=False)
@@ -1130,25 +1395,148 @@ def contract_left_beta(H, B, n_b, n_a2, n_b2, offsets_out, fspec: FusedSpec, fil
     return E.reshape(Da2, Db2, Dv, Dt)
 
 
-def contract_right(V, A, B, signs, n_a, n_b, n_a2, n_b2, fspec: FusedSpec):
+def _kron_kernel(na_groups, la, ta_perm, ta_first, ta_count, sa_perm, sa_first, sa_count, nb_groups, lb, tb_perm,
+                 tb_first, tb_count, sb_perm, sb_first, sb_count, off, out_index, out_start, out_width, y, wa, wb,
+                 *refs, R_A, R_B, BK, BN, S_a, S_i, S_b, S_j, S_v, U_a, U_i, V_b, V_j, T_a, T_b, T_v, out_lo,
+                 n_out_index, trash):
+    """One program: channel v = program_id(0), columns [BN c, BN (c + 1)) of each output row's sector (c =
+    program_id(1)). For each pair of target label groups (alpha L_a, beta L_b), the output rows (a2, b2, v) with
+    n_a2 = L_a, n_b2 = L_b lie in the sector of L_a + L_b + off[v]; for R_A of the alpha targets and R_B of the beta
+    targets at a time, E[a2, b2, v, cols] = sum over the beta sources (b, j) (n_b + j = L_b) of B[b, j, b2] h_(b, j),
+    h_(b, j)[a2, cols] = sum over the alpha sources (a, i) (n_a + i = L_a) of A[a, i, a2] Y[a, i, b, j, v, cols] (a dot,
+    BK sources at a time), h kept in registers: the intermediate is never written. R_B accumulators (R_A, BN) (one per
+    beta target of the block, unrolled); sources by label groups as label_contract's (_label_groups). Strides: Y (a, i,
+    b, j, v), A (a, i) (a2 contiguous), B (b, j) (b2 contiguous), E (a2, b2, v); the columns contiguous last."""
+    out = refs[-1]
+    v, c = pl.program_id(0), pl.program_id(1)
+    cols = c * BN + jnp.arange(BN)
+    off_v = off[v]
+
+    def alpha_group(ga, carry):
+        def beta_group(gb, carry):
+            N = la[ga] + lb[gb] + off_v - out_lo
+            k = jnp.where((N >= 0) & (N < n_out_index), out_index[jnp.clip(N, 0, n_out_index - 1)], -1)
+            width = out_width[jnp.maximum(k, 0)]
+
+            @pl.when((k >= 0) & (c * BN < width))
+            def _():
+                col_ok = cols < width
+                col0 = out_start[k]
+                n_ta, f_ta, n_sa, f_sa = ta_count[ga], ta_first[ga], sa_count[ga], sa_first[ga]
+                n_tb, f_tb, n_sb, f_sb = tb_count[gb], tb_first[gb], sb_count[gb], sb_first[gb]
+
+                def a_block(ab, carry):
+                    ra = ab * R_A + jnp.arange(R_A)
+                    ra_ok = ra < n_ta
+                    ta = ta_perm[jnp.where(ra_ok, f_ta + ra, 0)]  # (R_A,) alpha targets
+
+                    def b_block(bb, carry):
+                        q_ok = [bb * R_B + q < n_tb for q in range(R_B)]
+                        tb = [tb_perm[jnp.where(q_ok[q], f_tb + bb * R_B + q, 0)] for q in range(R_B)]
+
+                        def source(m, accs):
+                            code = sb_perm[f_sb + m]
+                            b, j = _div(code, 2), _rem(code, 2)
+                            y_base = b * S_b + j * S_j + v * S_v + col0
+
+                            def step(kc, h):
+                                kk = kc * BK + jnp.arange(BK)
+                                k_ok = kk < n_sa
+                                src = sa_perm[jnp.where(k_ok, f_sa + kk, 0)]
+                                a, i = _div(src, 2), _rem(src, 2)
+                                w_ok = k_ok[:, None] & ra_ok[None, :]
+                                ws = plgpu.load(wa.at[jnp.where(w_ok, a[:, None] * U_a + i[:, None] * U_i + ta[None, :],
+                                                                0)], mask=w_ok, other=0.0)  # (BK, R_A)
+                                y_ok = k_ok[:, None] & col_ok[None, :]
+                                ys = plgpu.load(y.at[jnp.where(y_ok, (a * S_a + i * S_i)[:, None] + y_base
+                                                               + cols[None, :], 0)], mask=y_ok, other=0.0)  # (BK, BN)
+                                return h + lax.dot_general(ws, ys, (((0,), (0,)), ((), ())),
+                                                           precision=dot_precision(ws.dtype),
+                                                           preferred_element_type=h.dtype)
+
+                            h = lax.fori_loop(0, lax.div(n_sa + BK - 1, jnp.asarray(BK, n_sa.dtype)), step,
+                                              jnp.zeros((R_A, BN), out.dtype))
+                            return tuple(acc + h * jnp.where(q_ok[q], wb[b * V_b + j * V_j + tb[q]], 0.0)
+                                         for q, acc in enumerate(accs))
+
+                        accs = lax.fori_loop(0, n_sb, source, tuple(jnp.zeros((R_A, BN), out.dtype)
+                                                                    for _ in range(R_B)))
+                        for q, acc in enumerate(accs):
+                            z_ok = ra_ok[:, None] & col_ok[None, :] & q_ok[q]
+                            where = ta[:, None] * T_a + tb[q] * T_b + v * T_v + col0 + cols[None, :]
+                            plgpu.store(out.at[jnp.where(z_ok, where, trash)], acc, mask=z_ok)
+                        return carry
+
+                    lax.fori_loop(0, lax.div(n_tb + R_B - 1, jnp.asarray(R_B, n_tb.dtype)), b_block, 0)
+                    return carry
+
+                lax.fori_loop(0, lax.div(n_ta + R_A - 1, jnp.asarray(R_A, n_ta.dtype)), a_block, 0)
+
+            return carry
+
+        lax.fori_loop(0, nb_groups[0], beta_group, 0)
+        return carry
+
+    lax.fori_loop(0, na_groups[0], alpha_group, 0)
+
+
+def contract_left_kron(Y, A, B, n_a, n_b, n_a2, n_b2, offsets_out, fspec: FusedSpec, fill=True, *, R_A=None, R_B=None,
+                       BK=None, BN=None, num_warps=None, num_stages=None, interpret=None):
+    """contract_left in one pass (_kron_kernel): E[a2, b2, v, t] = sum over (a, i) with n_a + i = n_a2 and (b, j) with
+    n_b + j = n_b2 of A[a, i, a2] B[b, j, b2] Y[a, i, b, j, v, t] on the rows of sector n_a2 + n_b2 + off[v], zeros
+    elsewhere (fill) or undefined there; the same arguments and result as contract_left (the products summed in
+    another order). Y is read once and the alpha intermediate stays in registers. Tile: KRON_TILE unless given."""
+    _, _, Db, _, Dv, Dt = Y.shape
+    Da2, Db2 = A.shape[2], B.shape[2]
+    tile = KRON_TILE
+    R_A, R_B, BK, BN = R_A or tile[0], R_B or tile[1], BK or tile[2], BN or tile[3]
+    num_warps, num_stages = num_warps or tile[4], num_stages or tile[5]
+    interpret = jax.default_backend() != "gpu" if interpret is None else bool(interpret)
+    extra = 1 if interpret else 0
+    out_size = Da2 * Db2 * Dv * Dt
+    off = jnp.zeros(Dv, jnp.int32) if offsets_out is None else jnp.asarray(offsets_out, jnp.int32)
+    alpha = _label_groups(n_a2, n_a, fspec.alpha_stride)  # pair keys: an alpha electron adds the stride
+    beta = _label_groups(n_b2, n_b, 1)
+    static = [jnp.asarray(np.asarray(v, np.int64)) for v in (fspec.out_index, fspec.out_start, fspec.out_width)]
+    args = (jnp.reshape(alpha[0], (1,)), *alpha[1:], jnp.reshape(beta[0], (1,)), *beta[1:], off, *static,
+            Y.reshape(-1), A.reshape(-1), B.reshape(-1))
+    aliases = {}
+    if fill:
+        base = _zeros_after(Y, out_size)
+        args += (jnp.concatenate([base, jnp.zeros(1, Y.dtype)]) if extra else base,)
+        aliases = {len(args) - 1: 0}
+    kernel = partial(_kron_kernel, R_A=R_A, R_B=R_B, BK=BK, BN=BN, S_a=2 * Db * 2 * Dv * Dt, S_i=Db * 2 * Dv * Dt,
+                     S_b=2 * Dv * Dt, S_j=Dv * Dt, S_v=Dt, U_a=2 * Da2, U_i=Da2, V_b=2 * Db2, V_j=Db2,
+                     T_a=Db2 * Dv * Dt, T_b=Dv * Dt, T_v=Dt, out_lo=fspec.out_lo, n_out_index=len(fspec.out_index),
+                     trash=out_size if extra else 0)
+    options = {} if interpret else dict(compiler_params=plgpu.CompilerParams(num_warps=num_warps,
+                                                                             num_stages=num_stages))
+    z = pl.pallas_call(kernel, out_shape=jax.ShapeDtypeStruct((out_size + extra,), Y.dtype),
+                       grid=(Dv, -(-max(fspec.out_width) // BN)), input_output_aliases=aliases, interpret=interpret,
+                       name="contract_left_kron", **options)(*args)
+    return (z[:out_size] if extra else z).reshape(Da2, Db2, Dv, Dt)
+
+
+def contract_right(V, A, B, signs, n_a, n_b, n_a2, n_b2, fspec: FusedSpec, fill=True):
     """_right_transfer's walker GEMMs on label blocks: V (2, Db2, Da2, 2, Dv, Dt) as fused_trial_apply(...,
     layout="right", fill=False) writes it ((n_beta, b', a', n_alpha, v, t), no sign), A (Da, 2, Da2), B (Db, 2, Db2)
     the undressed walker tensors, signs (Db, 2) the sign factors (they go on the alpha contraction), labels of a, b on
     the site's left bond and a2, b2 (a', b') on its right. Returns (Db, Da, Dv, Dt), zeros outside the rows' sectors,
-    as the beta tensordot and the signed alpha dot_general give it."""
+    as the beta tensordot and the signed alpha dot_general give it; without fill those entries are undefined (szsz_gemm
+    with TROT_SZSZ_FILL=0, which masks what it reads whole)."""
     _, Db2, Da2, _, Dv, Dt = V.shape
     Da, Db = A.shape[0], B.shape[0]
     zero = jnp.zeros(Dv, jnp.int32)
     # V2[b, a2, i, v, t] = sum_{b2, j} B[b, j, b2] V[j, b2, a2, i, v, t]: rows of sector n_b + n_a2 - i
-    V2 = label_contract(V, B, n_b2, n_b, -1, (Da2, 2, Dv), n_a2, -1, zero, None, fspec,
+    V2 = label_contract(V, B, n_b2, n_b, -1, (Da2, 2, Dv), n_a2, -fspec.alpha_stride, zero, None, fspec,
                         in_strides=(Da2 * 2 * Dv * Dt, Db2 * Da2 * 2 * Dv * Dt, 2 * Dv * Dt, Dv * Dt, Dt),
                         out_strides=(Da2 * 2 * Dv * Dt, 0, 2 * Dv * Dt, Dv * Dt, Dt), w_strides=(1, Db2, 2 * Db2),
                         out_size=Db * Da2 * 2 * Dv * Dt, fill=False)
     # out[b, a, v, t] = sum_{a2, i} A[a, i, a2] signs[b, i] V2[b, a2, i, v, t]: rows of sector n_a + n_b
-    out = label_contract(V2, A, n_a2, n_a, -1, (Db, 1, Dv), n_b, 0, zero, signs, fspec,
+    out = label_contract(V2, A, n_a2, n_a, -fspec.alpha_stride, (Db, 1, Dv), n_b, 0, zero, signs, fspec,
                          in_strides=(2 * Dv * Dt, Dv * Dt, Da2 * 2 * Dv * Dt, 0, Dt),
                          out_strides=(Dv * Dt, 0, Da * Dv * Dt, 0, Dt), w_strides=(1, Da2, 2 * Da2),
-                         out_size=Db * Da * Dv * Dt, fill=True, sign_mode="rest_s")
+                         out_size=Db * Da * Dv * Dt, fill=fill, sign_mode="rest_s")
     return out.reshape(Db, Da, Dv, Dt)
 
 
@@ -1168,7 +1556,7 @@ def forward_walker_blocks(Z, A, B, signs, n_a, n_b, n_c, n_d, fspec: FusedSpec):
     Dc, Dd = A.shape[2], B.shape[2]
     zero = jnp.zeros(1, jnp.int32)
     # H[c, i, b, j, t] = sum_a A[a, i, c] Z[a, i, b, j, t], i kept: rows of sector n_c + n_b + j
-    H = label_contract(Z, A, n_a, n_c, 1, (Db, 2, 1), n_b, 1, zero, None, fspec,
+    H = label_contract(Z, A, n_a, n_c, fspec.alpha_stride, (Db, 2, 1), n_b, 1, zero, None, fspec,
                        in_strides=(2 * Db * 2 * Dt, Db * 2 * Dt, 2 * Dt, Dt, 0),
                        out_strides=(2 * Db * 2 * Dt, Db * 2 * Dt, 2 * Dt, Dt, 0), w_strides=(2 * Dc, Dc, 1),
                        out_size=Dc * 2 * Db * 2 * Dt, fill=False, keep_s=True)
@@ -1190,7 +1578,7 @@ def backward_walker_blocks(U, A, B, signs, n_a, n_b, n_c, n_d, fspec: FusedSpec)
     Da, Db = A.shape[0], B.shape[0]
     zero = jnp.zeros(1, jnp.int32)
     # H[a, i, d, j, t] = sum_c A[a, i, c] U[j, c, d, i, t], i kept: rows of sector n_a + n_d - j
-    H = label_contract(U, A, n_c, n_a, -1, (Dd, 2, 1), n_d, -1, zero, None, fspec,
+    H = label_contract(U, A, n_c, n_a, -fspec.alpha_stride, (Dd, 2, 1), n_d, -1, zero, None, fspec,
                        in_strides=(Dd * 2 * Dt, Dt, 2 * Dt, Dc * Dd * 2 * Dt, 0),
                        out_strides=(2 * Dd * 2 * Dt, Dd * 2 * Dt, 2 * Dt, Dt, 0), w_strides=(1, Dc, 2 * Dc),
                        out_size=Da * 2 * Dd * 2 * Dt, fill=False, keep_s=True)
@@ -1204,7 +1592,8 @@ def backward_walker_blocks(U, A, B, signs, n_a, n_b, n_c, n_d, fspec: FusedSpec)
 
 def _gemm_kernel(a, b, c, *, BK, K):
     def step(k, acc):
-        return acc + jnp.dot(a[:, pl.ds(k * BK, BK)], b[pl.ds(k * BK, BK), :], preferred_element_type=acc.dtype)
+        return acc + jnp.dot(a[:, pl.ds(k * BK, BK)], b[pl.ds(k * BK, BK), :], preferred_element_type=acc.dtype,
+                             precision=dot_precision(a.dtype))
 
     c[...] = lax.fori_loop(0, K // BK, step, jnp.zeros(c.shape, c.dtype))
 

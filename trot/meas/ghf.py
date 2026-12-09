@@ -350,17 +350,23 @@ def make_ghf_meas_ops_chol(sys: System) -> MeasOps:
 
 
 def _energy_from_full_green(G: jax.Array, ham_data: HamHubbard, norb: int) -> jax.Array:
+    """sum_s sum_ij h1_s[i, j] G_s[i, j] + sum_i u_i (G_uu G_dd - G_ud G_du)_ii, with G[i, j] = <c+_i c_j> (mixed):
+    h1 (norb, norb) or (2, norb, norb) per spin, u a scalar or (norb,) per site (HamHubbard)."""
     h1 = ham_data.h1
     u = ham_data.u
+    h_up, h_dn = (h1[0], h1[1]) if h1.ndim == 3 else (h1, h1)
 
-    e1 = jnp.sum(G[:norb, :norb] * h1) + jnp.sum(G[norb:, norb:] * h1)
+    e1 = jnp.sum(G[:norb, :norb] * h_up) + jnp.sum(G[norb:, norb:] * h_dn)
 
     g_uu = jnp.diagonal(G[:norb, :norb])
     g_dd = jnp.diagonal(G[norb:, norb:])
     g_ud = jnp.diagonal(G[:norb, norb:])
     g_du = jnp.diagonal(G[norb:, :norb])
 
-    e2 = u * (jnp.sum(g_uu * g_dd) - jnp.sum(g_ud * g_du))
+    if jnp.ndim(u) == 1:  # a site-dependent U
+        e2 = jnp.sum(u * (g_uu * g_dd - g_ud * g_du))
+    else:
+        e2 = u * (jnp.sum(g_uu * g_dd) - jnp.sum(g_ud * g_du))
     return e1 + e2
 
 

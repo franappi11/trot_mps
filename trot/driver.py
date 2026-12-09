@@ -4,6 +4,7 @@ import dataclasses
 import os
 import math
 import time
+import types
 from functools import partial
 from typing import Any, Callable, NamedTuple, cast
 
@@ -113,6 +114,7 @@ def _analyze_energy_errors(
     weights: Any,
     *,
     error_method: str,
+    input_is_numerator: bool = False,
 ) -> EnergyErrorAnalysis:
     """Evaluate blocking and Gamma errors without silently substituting either."""
 
@@ -121,7 +123,7 @@ def _analyze_energy_errors(
             "error_method must be either 'gamma' or 'blocking'; " f"received {error_method!r}"
         )
 
-    blocking = blocking_analysis_ratio(energies, weights, print_q=False)
+    blocking = blocking_analysis_ratio(energies, weights, print_q=False, input_is_numerator=input_is_numerator)
     n_samples = int(np.asarray(energies).size)
     if n_samples < 4:
         gamma = {
@@ -135,7 +137,7 @@ def _analyze_energy_errors(
             "warnings": ("Gamma analysis requires at least four samples",),
         }
     else:
-        gamma = gamma_analysis_ratio(energies, weights, print_q=False)
+        gamma = gamma_analysis_ratio(energies, weights, print_q=False, input_is_numerator=input_is_numerator)
         if not np.isclose(
             float(blocking["mu"]),
             float(gamma["mu"]),
@@ -277,6 +279,66 @@ def _print_energy_error_analysis(analysis: EnergyErrorAnalysis) -> None:
         print(f"  Gamma warning           = {warning}")
 
 
+def reweighted_energy_analysis(block_diagnostics: dict, *, error_method: str) -> dict[str, Any] | None:
+    """The MPS block's reweighted mixed estimator (trot.prop.mps_cpmc.reweighted_scalars, TROT_MEASURE_REWEIGHT) over
+    the sampling blocks of run_qmc's block_diagnostics (not filtered by the energy outlier mask): the mean and error of
+    the ratio of the raw energy and weight sums, and the paired within-block shift with the same signed weights.
+    An unresolved denominator or an unrecoverable legacy numerator gives an unavailable estimate."""
+    if "energy_rw" not in block_diagnostics:
+        return None
+    energies = np.asarray(block_diagnostics["energy_rw"], dtype=float)
+    if energies.size == 0:
+        return None
+    weights = np.asarray(block_diagnostics["weight_rw"], dtype=float)
+
+    def block_mean(key):
+        return float(np.mean(np.asarray(block_diagnostics[key], dtype=float)))
+
+    summary = dict(r_mean=block_mean("rw_mean"), ess=block_mean("rw_ess"), flips=block_mean("rw_flips"),
+                   n_blocks=int(energies.size), error_method=error_method)
+    if "rw_invalid" in block_diagnostics:
+        summary["invalid_walkers_per_block"] = block_mean("rw_invalid")
+
+    def unavailable(reason):
+        return dict(summary, mean=np.nan, stderr=np.nan, shift=np.nan, shift_stderr=np.nan,
+                    reliable=False, warning=reason)
+
+    if "energy_rw_numerator" in block_diagnostics:
+        nums = np.asarray(block_diagnostics["energy_rw_numerator"], dtype=float)
+        shift_nums = np.asarray(block_diagnostics["energy_rw_shift_numerator"], dtype=float)
+    elif np.any(weights == 0):
+        return unavailable("legacy diagnostics omit the numerator of a zero-weight block")
+    else:
+        nums = weights * energies
+        shift_nums = weights * np.asarray(block_diagnostics["energy_rw_shift"], dtype=float)
+    if not all(np.isfinite(v).all() for v in (weights, nums, shift_nums)):
+        return unavailable("a reweighted block sum is non-finite")
+    if abs(weights.sum()) <= 10 * np.finfo(float).eps * max(np.abs(weights).sum(), np.finfo(float).tiny):
+        return unavailable("the total signed reweighting denominator is zero or numerically unresolved")
+    value = _analyze_energy_errors(nums, weights, error_method=error_method, input_is_numerator=True)
+    shift = _analyze_energy_errors(shift_nums, weights, error_method=error_method, input_is_numerator=True)
+    return dict(summary, mean=value.mean, stderr=value.stderr, reliable=value.reliable,
+                shift=shift.mean, shift_stderr=shift.stderr)
+
+
+def _print_reweighted_energy(analysis: dict[str, Any] | None) -> None:
+    if analysis is None:
+        return
+    print(f"\nReweighted estimator (weights x <T|W>_measure / <T|W>_walk; {analysis['n_blocks']} sampling blocks, "
+          "none rejected):")
+    if analysis.get("warning"):
+        print(f"  unavailable: {analysis['warning']}")
+        return
+    print(f"  mean                    = {analysis['mean']:.12f}")
+    print(f"  SE                      = {analysis['stderr']:.6e} ({analysis['error_method']}, "
+          f"reliable={'yes' if analysis['reliable'] else 'no'})")
+    print(f"  paired block shift (rw weights) = {analysis['shift']:+.6e} +/- {analysis['shift_stderr']:.6e}")
+    print(f"  per block: mean r {analysis['r_mean']:.4f}, effective walkers {analysis['ess']:.1f}, "
+          f"r <= 0 {analysis['flips']:.2f}")
+    if analysis.get("invalid_walkers_per_block"):
+        print(f"  invalid reweighted walkers per block = {analysis['invalid_walkers_per_block']:.2f}")
+
+
 class MixedQmcResult(NamedTuple):
     # currently only support pt2CCSD
     guide_mean_energy: jax.Array
@@ -365,6 +427,106 @@ def _initial_projected_estimator(
     )
 
 
+# TROT_SPLIT_BLOCK=1 (2026-11-20, opt-in until timed): a block whose function has the parts `propagate` and `measure`
+# (trot.prop.mps_cpmc.make_block's; block = measure(propagate(state))) runs as two jitted programs per block instead of
+# one scan of whole blocks (SplitRunBlocks). Each program is compiled and cached on its own: the 10x10 MPS-CPMC block
+# as one program (7506425, 7506428) was 2.9-3.2 GB serialized, past the persistent cache's 2 GB limit, so every job
+# compiled it again (3.6 h); each part is about half of it. A block function without the parts (or a partial of one,
+# whose arguments the parts get too) keeps the scan.
+SPLIT_BLOCK = os.environ.get("TROT_SPLIT_BLOCK", "0") == "1"
+
+
+def _block_parts(block_fn) -> tuple[Callable, Callable] | None:
+    """(propagate, measure) of a block function that has them (through functools.partial: the partial's arguments
+    applied to both), else None."""
+    if isinstance(block_fn, partial):
+        parts = _block_parts(block_fn.func)
+        return None if parts is None else tuple(partial(p, *block_fn.args, **block_fn.keywords) for p in parts)
+    propagate, measure = getattr(block_fn, "propagate", None), getattr(block_fn, "measure", None)
+    return None if propagate is None or measure is None else (propagate, measure)
+
+
+class _SplitCompiled:
+    """Both programs of a SplitRunBlocks compiled (parts: propagation, measurement). memory_analysis: the part with
+    the larger total (they run one after the other, so the peak is the larger one's), its temp, argument, output and
+    alias sizes, the generated code of both; as_text: both programs' HLO, one after the other."""
+
+    def __init__(self, parts):
+        self.parts = tuple(parts)
+
+    @staticmethod
+    def _total(stats) -> int:
+        names = ("temp_size_in_bytes", "argument_size_in_bytes", "output_size_in_bytes")
+        return sum(int(getattr(stats, n, 0) or 0) for n in names) - int(getattr(stats, "alias_size_in_bytes", 0) or 0)
+
+    def memory_analysis(self):
+        stats = [part.memory_analysis() for part in self.parts]
+        if any(s is None for s in stats):
+            return None
+        peak = max(stats, key=self._total)
+        names = ("temp_size_in_bytes", "argument_size_in_bytes", "output_size_in_bytes", "alias_size_in_bytes")
+        values = {n: int(getattr(peak, n, 0) or 0) for n in names}
+        values["generated_code_size_in_bytes"] = sum(int(getattr(s, "generated_code_size_in_bytes", 0) or 0)
+                                                     for s in stats)
+        return types.SimpleNamespace(**values)
+
+    def as_text(self) -> str:
+        return "\n\n".join(part.as_text() for part in self.parts)
+
+
+class _SplitLowered:
+    def __init__(self, parts):
+        self.parts = tuple(parts)
+
+    def compile(self) -> _SplitCompiled:
+        return _SplitCompiled(part.compile() for part in self.parts)
+
+
+class SplitRunBlocks:
+    """make_run_blocks' run_blocks for a block in two parts (TROT_SPLIT_BLOCK=1): per block the jitted propagation
+    (run_propagation) and the jitted measurement (run_measurement), each its own program in the compilation caches.
+    Called as the scan is, run_blocks(state0, *, ham_data, trial_data, meas_ctx, prop_ctx, n_blocks) ->
+    (state, scalars stacked over the blocks, observables stacked over the blocks), the blocks one after the other in
+    Python; lower(...) gives both programs lowered for the same arguments (compile(): _SplitCompiled)."""
+
+    def __init__(self, parts, **kwargs):
+        propagate, measure = parts
+        names = tuple(kwargs["observable_names"])
+
+        def run_propagation(state, ham_data, trial_data, meas_ctx, prop_ctx):
+            return propagate(state, ham_data=ham_data, trial_data=trial_data, meas_ctx=meas_ctx, prop_ctx=prop_ctx,
+                             **kwargs)
+
+        def run_measurement(state, ham_data, trial_data, meas_ctx, prop_ctx):
+            state, obs = measure(state, ham_data=ham_data, trial_data=trial_data, meas_ctx=meas_ctx,
+                                 prop_ctx=prop_ctx, **kwargs)
+            return state, obs.scalars, tuple(obs.observables[name] for name in names)
+
+        self.propagation, self.measurement = jax.jit(run_propagation), jax.jit(run_measurement)
+
+    def __call__(self, state0, *, ham_data, trial_data, meas_ctx, prop_ctx, n_blocks: int):
+        if int(n_blocks) < 1:
+            raise ValueError("SplitRunBlocks runs at least one block")
+        args = (ham_data, trial_data, meas_ctx, prop_ctx)
+        state, scalars, observables = state0, [], []
+        for _ in range(int(n_blocks)):
+            state, block_scalars, block_observables = self.measurement(self.propagation(state, *args), *args)
+            scalars.append(block_scalars)
+            observables.append(block_observables)
+        stack = lambda *blocks: jnp.stack(blocks)  # noqa: E731
+        return state, jax.tree_util.tree_map(stack, *scalars), jax.tree_util.tree_map(stack, *observables)
+
+    def lower(self, state0, *, ham_data, trial_data, meas_ctx, prop_ctx, n_blocks: int = 1) -> _SplitLowered:
+        """Both programs lowered as the blocks call them (n_blocks does not change them): the measurement for the
+        propagation's output types."""
+        args = (ham_data, trial_data, meas_ctx, prop_ctx)
+        propagation = self.propagation.lower(state0, *args)
+        propagated = getattr(propagation, "out_info", None)
+        if propagated is None:
+            propagated = jax.eval_shape(self.propagation, state0, *args)
+        return _SplitLowered((propagation, self.measurement.lower(propagated, *args)))
+
+
 def make_run_blocks(
     *,
     block_fn: BlockFn,
@@ -379,7 +541,13 @@ def make_run_blocks(
     Build a jitted run_blocks.
     We keep ham_data, trial_data, meas_ctx, prop_ctx as arguments to
     improve compilation, as these objects can be large.
+    With TROT_SPLIT_BLOCK=1 and a block function with propagate / measure parts: a SplitRunBlocks (two programs per
+    block, the same interface).
     """
+    parts = _block_parts(block_fn) if SPLIT_BLOCK else None
+    if parts is not None:
+        return SplitRunBlocks(parts, sys=sys, params=params, trial_ops=trial_ops, meas_ops=meas_ops,
+                              prop_ops=prop_ops, observable_names=tuple(observable_names))
 
     @partial(jax.jit, static_argnames=("n_blocks",))
     def run_blocks(
@@ -419,6 +587,36 @@ def make_run_blocks(
 # run's block counts, so the persistent compilation cache serves a production run from a short test's compile with the
 # same settings. 0 (default): the batches above.
 BLOCKS_PER_CALL = int(os.environ.get("TROT_BLOCKS_PER_CALL", 0))
+
+# TROT_MEMORY_REPORT=1: with a fixed n_chunks (no automatic search, which prints these anyway) the block program is
+# compiled ahead of the run once more and XLA's memory analysis printed: temp, arguments, outputs, aliased, generated
+# code ("[memory] ..."). With the persistent compilation cache on, the run's own compile is then a cache hit; without
+# it the program compiles twice. Off by default.
+MEMORY_REPORT = os.environ.get("TROT_MEMORY_REPORT", "0") == "1"
+
+
+def _report_compiled_memory(run_blocks, params, state, **lower_args) -> dict | None:
+    """MEMORY_REPORT's line: XLA's memory analysis of run_blocks compiled for lower_args (the run's state and data,
+    n_blocks), in GiB; returns the numbers (bytes), or None when the backend gives no analysis."""
+    start = time.perf_counter()
+    compiled = run_blocks.lower(state, **lower_args).compile()  # as the automatic search lowers it
+    stats = compiled.memory_analysis()
+    if stats is None:
+        print("[memory] the compiler gives no memory analysis on this backend", flush=True)
+        return None
+    names = ("temp_size_in_bytes", "argument_size_in_bytes", "output_size_in_bytes", "alias_size_in_bytes",
+             "generated_code_size_in_bytes")
+    values = {name.removesuffix("_size_in_bytes"): int(getattr(stats, name, 0) or 0) for name in names}
+    total = _compiled_memory_bytes(compiled)
+    print(f"[memory] n_chunks={params.n_chunks} (fixed): compiler estimate {(total or 0) / 2 ** 30:.2f} GiB = "
+          + ", ".join(f"{k} {v / 2 ** 30:.2f}" for k, v in values.items())
+          + f" GiB (compiled in {time.perf_counter() - start:.1f} s)", flush=True)
+    for name, part in zip(("propagation", "measurement"), getattr(compiled, "parts", ())):  # TROT_SPLIT_BLOCK=1
+        part_total = _compiled_memory_bytes(part)
+        part_stats = part.memory_analysis()
+        print(f"[memory]   {name} program: {(part_total or 0) / 2 ** 30:.2f} GiB, temp "
+              f"{int(getattr(part_stats, 'temp_size_in_bytes', 0) or 0) / 2 ** 30:.2f} GiB", flush=True)
+    return dict(values, total=int(total or 0), n_chunks=int(params.n_chunks))
 
 
 def _auto_chunk_probe_n_blocks(params: QmcParams) -> int:
@@ -543,7 +741,12 @@ def _make_run_blocks_with_auto_chunks(
         )
 
     if not params.auto_n_chunks:
-        return params, build(params)
+        run_blocks = build(params)
+        if MEMORY_REPORT:  # TROT_MEMORY_REPORT=1: the fixed chunks' compiler estimate
+            _report_compiled_memory(run_blocks, params, state, ham_data=ham_data, trial_data=trial_data,
+                                    meas_ctx=meas_ctx, prop_ctx=prop_ctx,
+                                    n_blocks=_auto_chunk_probe_n_blocks(params))
+        return params, run_blocks
     if params.n_chunks <= 0:
         raise ValueError("QmcParams.n_chunks must be positive.")
 
@@ -1155,6 +1358,13 @@ def run_qmc(
             noise_values = jnp.concatenate(noise_chunks)
             noise_rms_mha = 1000.0 * jnp.sqrt(jnp.mean(noise_values**2))
             diagnostic_text = f"  tail_rms={float(noise_rms_mha):.3f} mHa"
+        rw_chunks = block_diagnostics_s.get("energy_rw", [])
+        if rw_chunks:  # the MPS block's reweighted estimator (trot.prop.mps_cpmc): its running mean
+            w_rw = jnp.concatenate(block_diagnostics_s["weight_rw"])
+            num_chunks = block_diagnostics_s.get("energy_rw_numerator")
+            nums = jnp.concatenate(num_chunks) if num_chunks else w_rw * jnp.concatenate(rw_chunks)
+            den = float(jnp.sum(w_rw))
+            diagnostic_text += f"  E_rw={float(jnp.sum(nums)) / den:.10f}" if den else "  E_rw=unavailable"
         se_text = f"{se:10.3e}" if np.isfinite(se) else f"{'unavailable':>10s}"
         print(
             f"[blk {start + n:4d}/{params.n_blocks}]  "
@@ -1243,6 +1453,7 @@ def run_qmc(
         error_method=params.error_method,
     )
     _print_energy_error_analysis(error_analysis)
+    _print_reweighted_energy(reweighted_energy_analysis(block_diagnostics, error_method=params.error_method))
     mean, err = error_analysis.mean, error_analysis.stderr
     blocking_stats = error_analysis.blocking
     gamma_stats = error_analysis.gamma

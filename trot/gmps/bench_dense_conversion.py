@@ -22,6 +22,11 @@ much of a factored matrix lies outside its carried blocks. --variants chi:move:e
 checked walkers with a random d=4 MPS of bond B and compares with the own-counts oracle, whose labels are exact: wrong
 signs on weighted states show there, truncation near-ties only at the level of the state errors.
 
+Gates (--gates, or a variant's fifth field): the sector gates and moves (trot.gmps.sector_svd, one SVD per charge
+block) against the gram and jw ones; for every variant the charge blocks of the factorisations above --block (side
+median / 95% / max, the share that fits the block, charges per matrix) and the share that went to the dense fallback.
+That is the measurement that sizes --block and --window (notes/sector_svd_plan.md, stage 0).
+
 The walkers are an .npz file: up / dn (the run folders of ex_6x6_doped_diag.py, walkers_block*.npz) or walkers_0 /
 walkers_1 (PropState dumps, e.g. the free-electron runs uhf_6x6_doped.py, uhf_8x8_doped.py). The gates come from the
 run's walker_plan.pkl (--plan; its bond plans give the frozen baseline) or, without it, from the free-fermion
@@ -34,6 +39,9 @@ a trial is not at hand for the 8x8).
     # 8x8: walkers of the free-electron CPMC run, plan frozen on the free-fermion determinant
     ./submit_ex_2d.sh h100 bench_dense_conversion.py /mnt/ceph/users/fnappi/trot_walkers/uhf_8x8_doped_U8/walkers_00340.npz \\
         --side 8 --chi 16 32
+    # the sector gates and moves against production (gram) and jw, with the plan of a dense run (no frozen counts)
+    ./submit_ex_2d.sh h100 bench_dense_conversion.py <walkers.npz> --plan <walker_plan.pkl> --no-frozen --chi 64 128 \\
+        --variants 64:gram:default:snap:gram 64:sector:default:snap:sector:32 64:sector_exact:default:snap:sector_exact:32
 """
 from trot.config import configure_once
 
@@ -50,7 +58,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from trot.gmps import allocation, dense_engine, engine, utils
+from trot.gmps import allocation, dense_engine, engine, sector_svd, utils
 from trot.gmps import dense_conversion as dc
 from trot.trial.mps import make_walker_plan_from_plans
 
@@ -98,7 +106,11 @@ def build_plans(args, up):
     if args.plan:
         with open(args.plan, "rb") as handle:
             saved = pickle.load(handle)
-        return tuple(saved["reference"]), tuple(saved["orbital_plans"]), tuple(saved["bond_plans"]), "saved plan"
+        reference, plans, bonds = tuple(saved["reference"]), tuple(saved["orbital_plans"]), saved["bond_plans"]
+        if bonds is None or any(b is None for b in bonds):  # a dense run's plan: counts frozen here, on its reference
+            bonds = tuple(utils.plan_bonds(R, p, args.chi[0]) for R, p in zip(reference, plans))
+            return reference, plans, bonds, f"saved dense plan, counts frozen at bond {args.chi[0]}"
+        return reference, plans, tuple(bonds), "saved plan"
     if not args.side:
         raise SystemExit("give --plan (a run's walker_plan.pkl) or --side (the free-fermion reference)")
     n_sites, n_elec = up.shape[1], up.shape[2]
@@ -170,12 +182,42 @@ def sign_errors(blocks, trial_norm, hosts, dense):
     return max(scaled), max(relative)
 
 
-def parse_variant(text):
-    """'chi:move:eigh:snap' (snap: snap / nosnap), e.g. '32:cans:jacobi:snap'."""
-    chi, move, eigh, snap = text.split(":")
-    if move not in dc.MOVES or eigh not in dc.EIGH or snap not in ("snap", "nosnap"):
-        raise SystemExit(f"bad variant {text!r}: chi:{'|'.join(dc.MOVES)}:{'|'.join(dc.EIGH)}:snap|nosnap")
-    return int(chi), move, eigh, snap == "snap"
+def parse_variant(text, defaults):
+    """'chi:move:eigh:snap[:gate[:block[:solver]]]' (snap: snap / nosnap), e.g. '32:cans:jacobi:snap' or
+    '64:sector:default:snap:sector:32:auto' (the sector gates and moves with 32 x 32 blocks). Omitted fields take
+    defaults (gate, block, solver)."""
+    fields = text.split(":")
+    if not 4 <= len(fields) <= 7:
+        raise SystemExit(f"bad variant {text!r}: chi:move:eigh:snap[:gate[:block[:solver]]]")
+    chi, move, eigh, snap = fields[:4]
+    gate, block, solver = (fields[4:] + list(defaults)[len(fields) - 4:])[:3]
+    if (move not in dc.MOVES or eigh not in dc.EIGH or snap not in ("snap", "nosnap") or gate not in dc.GATES
+            or solver not in sector_svd.SOLVERS):
+        raise SystemExit(f"bad variant {text!r}: chi:{'|'.join(dc.MOVES)}:{'|'.join(dc.EIGH)}:snap|nosnap"
+                         f"[:{'|'.join(dc.GATES)}[:block[:{'|'.join(sector_svd.SOLVERS)}]]]")
+    return int(chi), move, eigh, snap == "snap", gate, int(block), solver
+
+
+def summarize_blocks(stats, converter, block):
+    """The charge blocks of the factorisations whose dense matrix exceeds a block (where the sector path matters), over
+    walkers and those factorisations: the largest block side (median, 95%, max), the share that fits `block`, the
+    number of charges per matrix (median, max), and the share of (walker, factorisation) pairs that went to the dense
+    fallback (sector gates and moves only; 0 otherwise)."""
+    big = np.array([max(shape) > block for shape in converter.shapes])
+    if not big.any():
+        return None
+    sizes, labels, fallback = (np.asarray(stats[k])[:, big] for k in ("block", "labels", "fallback"))
+    return dict(block_median=float(np.median(sizes)), block_p95=float(np.percentile(sizes, 95)),
+                block_max=float(sizes.max()), fit=float((sizes <= block).mean()), labels_median=float(np.median(labels)),
+                labels_max=float(labels.max()), fallback=float(fallback.mean()),
+                fallback_ops=float(fallback.any(axis=0).mean()))
+
+
+def format_blocks(s, block):
+    return (f"blocks of the matrices above {block}: side median {s['block_median']:.0f}, 95% {s['block_p95']:.0f}, max "
+            f"{s['block_max']:.0f}, {100 * s['fit']:.1f}% fit {block}; charges median {s['labels_median']:.0f}, max "
+            f"{s['labels_max']:.0f}; dense fallback {100 * s['fallback']:.2f}% of (walker, op) pairs, "
+            f"{100 * s['fallback_ops']:.1f}% of ops")
 
 
 def summarize_labels(stats):
@@ -233,6 +275,14 @@ def main(argv=None):
     parser.add_argument("--sign-check", type=int, default=0,
                         help="trial bond of the end-to-end label check on the checked walkers (0: off): the dense walkers' "
                              "overlap with a random d=4 MPS against the own-counts oracle's, with its exact labels")
+    parser.add_argument("--gates", nargs="+", default=["gram"], choices=list(dc.GATES),
+                        help="gate factorisations (with --chi x --moves; a variant's fifth field otherwise)")
+    parser.add_argument("--block", type=int, default=32, help="sector gates and moves: the blocks' side")
+    parser.add_argument("--window", type=int, default=16, help="sector gates and moves: charges per matrix")
+    parser.add_argument("--block-solver", default="auto", choices=list(sector_svd.SOLVERS),
+                        help="sector gates and moves: the blocks' SVD (sector_svd.block_svd)")
+    parser.add_argument("--spill", type=float, default=0.125,
+                        help="sector gates and moves: share of a batch the dense fallback may take alone")
     parser.add_argument("--unroll", type=int, default=1, help="unroll of the cans iteration (0: all steps)")
     parser.add_argument("--no-frozen", action="store_true", help="skip the frozen-count baseline")
     parser.add_argument("--out", type=Path, default=None, help="write the rows as JSON")
@@ -253,8 +303,10 @@ def main(argv=None):
     qa, qb = jnp.asarray(Qa), jnp.asarray(Qb)
     rows = []
 
-    variants = ([parse_variant(v) for v in args.variants] if args.variants else
-                [(chi, move, args.eigh, args.snap) for chi in args.chi for move in args.moves])
+    defaults = (args.gates[0], args.block, args.block_solver)
+    variants = ([parse_variant(v, defaults) for v in args.variants] if args.variants else
+                [(chi, move, args.eigh, args.snap, gate, args.block, args.block_solver)
+                 for chi in args.chi for gate in args.gates for move in args.moves])
     chis = sorted({v[0] for v in variants})
 
     # ---- host oracles: own counts at every chi, the frozen counts' discarded weight ----------------------------
@@ -290,10 +342,12 @@ def main(argv=None):
 
     # ---- dense bonds -------------------------------------------------------------------------------------------
     norm2 = jax.jit(jax.vmap(dc.mps_norm2))
-    for chi, move, eigh, snap in variants:
+    for chi, move, eigh, snap, gate, block, solver in variants:
         unroll = True if args.unroll == 0 else args.unroll
         converters = [dc.make_dense_converter(p, chi, move, cans_lo=args.cans_lo, gram_floor=args.gram_floor,
-                                              charge_gap=args.charge_gap, unroll=unroll, eigh=eigh, snap=snap)
+                                              charge_gap=args.charge_gap, unroll=unroll, eigh=eigh, snap=snap,
+                                              gate=gate, block=block, window=args.window, block_solver=solver,
+                                              spill=args.spill)
                       for p in orbital_plans]
         runs, compile_total, discarded, errors, diffs, outputs = [], 0.0, [], [], [], []
         for spin, (Q, conv) in enumerate(zip((qa, qb), converters)):
@@ -318,11 +372,16 @@ def main(argv=None):
                         if kind == "gate"})
         ratio = "" if frozen_seconds is None else f"  x{total / frozen_seconds:5.2f} of frozen"
         steps = f", {converters[0].polar_steps} polar steps" if move == "cans" else ""
-        print(f"dense {move:<5} bond {chi:3d} eigh {eigh} snap {snap}: compile {compile_total:6.1f} s  run "
-              f"{1e3 * total:8.1f} ms (alpha {1e3 * runs[0]:.1f}, beta {1e3 * runs[1]:.1f}){ratio}{steps}; gate eigh "
-              f"sizes up to {max(sizes)}")
+        sector = f" block {block} {solver}" if gate.startswith("sector") or move.startswith("sector") else ""
+        print(f"dense gate {gate} move {move} bond {chi:3d} eigh {eigh} snap {snap}{sector}: compile "
+              f"{compile_total:6.1f} s  run {1e3 * total:8.1f} ms (alpha {1e3 * runs[0]:.1f}, beta "
+              f"{1e3 * runs[1]:.1f}){ratio}{steps}; gate eigh sizes up to {max(sizes)}")
         print(f"    discarded {np.mean(np.concatenate(discarded)):.4e} (all walkers)  vs host own counts "
               f"max |diff| {max(diffs):.2e}  overlap error max {max(errors):.2e}")
+        blocks = summarize_blocks(s, converters[0], block)
+        if blocks is not None:
+            print(f"    charge blocks (alpha): " + format_blocks(blocks, block))
+            label.update(blocks)
         if label["first_seed"] >= 0:
             kind, site, step, _ = converters[0].ops[label["first_seed"]]
             label["first_seed_op"] = f"{kind} site {site} step {step} matrix {converters[0].shapes[label['first_seed']]}"
@@ -336,14 +395,24 @@ def main(argv=None):
             scaled, relative = sign_errors(blocks, trial_norm, hosts, dense)
             label.update(sign_error_scaled=scaled, sign_error_relative=relative)
             print(f"    sign check: |dense - oracle| max {scaled:.2e} of sqrt(<T|T>), {relative:.2e} relative")
-        rows.append(dict(kind="dense", move=move, chi=chi, charge_gap=args.charge_gap, gram_floor=args.gram_floor,
+        rows.append(dict(kind="dense", gate=gate, move=move, chi=chi, block=block, block_solver=solver, charge_gap=args.charge_gap, gram_floor=args.gram_floor,
                          eigh=eigh, snap=snap, compile_s=compile_total, run_ms=1e3 * total,
                          alpha_ms=1e3 * runs[0], beta_ms=1e3 * runs[1], discarded=float(np.mean(np.concatenate(discarded))),
                          discarded_diff_max=float(max(diffs)), overlap_error_max=float(max(errors)),
                          polar_steps=converters[0].polar_steps, **label))
-    if args.out:
-        args.out.write_text(json.dumps(dict(walkers=str(args.walkers), n=n, sites=n_sites, electrons=n_elec,
-                                            device=device.device_kind, rows=rows), indent=1))
+        write_rows(args, rows, n, n_sites, n_elec, device, final=False)  # after every variant: a timeout keeps them
+    write_rows(args, rows, n, n_sites, n_elec, device, final=True)
+
+
+def write_rows(args, rows, n, n_sites, n_elec, device, final):
+    """The rows so far as JSON to --out (rewritten after every variant, so a job killed by its time limit keeps the
+    finished variants); the path is printed once, at the end."""
+    if not args.out:
+        return
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(dict(walkers=str(args.walkers), n=n, sites=n_sites, electrons=n_elec,
+                                        device=device.device_kind, complete=final, rows=rows), indent=1))
+    if final:
         print("wrote", args.out)
 
 
