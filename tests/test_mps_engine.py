@@ -1760,6 +1760,110 @@ def test_fused_measurement_converting_first_in_chunks_or_behind_a_barrier(model,
     _assert_trees_close(got, want, rtol=1e-12)
 
 
+# ---------------------------------------------------------------------------------------------
+# The densities on dense walker legs (dense_engine.site_weights_gemm)
+# ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trial_kind", ["sz", "number"])
+def test_dense_spin_density_equals_the_sector_engines_at_an_exact_bond(model, trial_kind):
+    """spin_density_fns on a dense walker plan (dense_engine.site_weights_gemm, the trial as sector blocks or as full
+    matrices) equals the sector engine's spin_density on the exact plan, through the batch and the one-walker kernels.
+    Every walker has definite N_up and N_dn, so each channel's densities sum to its electrons, whatever the trial."""
+    ca, cb = _batch(model)
+    sector = _ctx(model, "exact", trial_kind)
+    want = np.asarray(jax.jit(meas_mps.spin_density_fns(sector).batch)(ca, cb, sector.data()))
+    trial = model.trials[trial_kind]
+    for layout in ("sector", "dense"):
+        plan = make_dense_walker_plan(*model.reference, model.plans["exact"].orbital_plans,
+                                      dc.DenseSpec(64, trial=layout), walker_qr="native")
+        ctx = build_mps_meas_ctx(model.ham, trial, plan=plan, kernel="mpo")
+        fns = meas_mps.spin_density_fns(ctx)
+        got = np.asarray(jax.jit(fns.batch)(ca, cb, ctx.data()))
+        assert got.shape == want.shape == (len(ca), 2, L)
+        np.testing.assert_allclose(got, want, rtol=1e-8, atol=1e-10)
+        np.testing.assert_allclose(got.sum(axis=2), np.broadcast_to(NELEC, (len(ca), 2)), rtol=0, atol=1e-9)
+        assert np.abs(got - got.mean(axis=2, keepdims=True)).max() > 1e-3  # not uniform: not a vacuous comparison
+        one = jax.jit(fns.one)
+        np.testing.assert_allclose(np.asarray(one(ca[0], cb[0], ctx.data())), got[0], rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("trial_kind", ["sz", "number", "sd"])
+def test_dense_spin_density_with_a_capped_bond_equals_the_explicit_contraction(model, trial_kind):
+    """With the bond capped, the dense spin_density is that of the converted walkers: the d=4 MPS of the dense
+    converter (combine_channels, its labels) with n_up or n_dn on one site, contracted with the trial and divided by
+    the plain overlap. The converted walkers keep definite (N_up, N_dn), so the sums hold too."""
+    plan = make_dense_walker_plan(*model.reference, model.plans["exact"].orbital_plans, dc.DenseSpec(CHI_TRUNC),
+                                  walker_qr="native")
+    trial = model.trials[trial_kind]
+    ctx = build_mps_meas_ctx(model.ham, trial, plan=plan, kernel="mpo")
+    ca, cb = _batch(model)
+    got = np.asarray(jax.jit(meas_mps.spin_density_fns(ctx).batch)(ca, cb, ctx.data()))
+    trial_np = [np.asarray(A) for A in trial.tensors]
+    converters = [jax.jit(dc.make_dense_converter(p, CHI_TRUNC, "gram", snap=True).convert)
+                  for p in plan.orbital_plans]
+    label = lambda charges: [np.round(np.asarray(q)).astype(int) for q in charges]
+    weights = (engine.N_UP_LOCAL, engine.N_DN_LOCAL)
+    for w, (a, b) in enumerate(zip(ca, cb)):
+        qa, _ = qr_with_det(jnp.asarray(a))
+        qb, _ = qr_with_det(jnp.asarray(b))
+        alpha, charges_a, _ = converters[0](qa)
+        beta, charges_b, _ = converters[1](qb)
+        tensors, _ = gmps_utils.combine_channels(alpha, label(charges_a), beta, label(charges_b))
+        tensors = [np.asarray(A) for A in tensors]
+        overlap = _mps_overlap(trial_np, tensors)
+        want = np.array([[_mps_overlap(trial_np, [A * weight[None, :, None] if k == i else A
+                                                   for k, A in enumerate(tensors)]) / overlap for i in range(L)]
+                         for weight in weights])
+        np.testing.assert_allclose(got[w], want, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(got.sum(axis=2), np.broadcast_to(NELEC, (len(ca), 2)), rtol=0, atol=1e-8)
+
+
+@pytest.mark.parametrize("trial_gemm", ["grouped", "fused", "blocked", "cublas"])
+def test_dense_spin_density_with_the_grouped_trial_products(model, monkeypatch, trial_gemm):
+    """site_weights_gemm with the walker's labels and TROT_TRIAL_GEMM grouped, fused, blocked or cublas (blocked and
+    cublas without the zero fills: its reads masked to the rows' sectors, as szsz_gemm's) gives the plain GEMMs'
+    densities. On a GPU cublas needs the library."""
+    if trial_gemm == "cublas":
+        _require_cublas_on_gpu()
+    monkeypatch.setattr(dense_engine, "DENSE_LABELS", "pair")
+    ca, cb = _batch(model)
+
+    def densities():  # on a fresh plan: nothing traced with the other flags is reused
+        _, ctx, _, _ = _signed_walker(model, "sector")
+        return np.asarray(jax.jit(meas_mps.spin_density_fns(ctx).batch)(ca, cb, ctx.data()))
+
+    monkeypatch.setattr(dense_engine, "TRIAL_GEMM", "dense")
+    want = densities()
+    monkeypatch.setattr(dense_engine, "TRIAL_GEMM", trial_gemm)
+    got = densities()
+    assert np.all(np.isfinite(got))
+    np.testing.assert_allclose(got, want, rtol=1e-11, atol=1e-13)
+
+
+def test_fused_measurement_with_the_densities_equals_the_separate_kernels(model):
+    """fused_measurement of a dense plan with the MPO energy and spin_density, alone or with szsz (in either order),
+    gives kernels.energies, szsz_fns' and spin_density_fns' batches; the overlaps come out as kernels.overlaps."""
+    _, ctx, _, _ = _signed_walker(model, "sector")
+    data = ctx.data()
+    ca, cb = _batch(model)
+    energies = np.asarray(jax.jit(ctx.kernels.energies)(ca, cb, data))
+    want = dict(szsz=np.asarray(jax.jit(szsz_fns(ctx).batch)(ca, cb, data)),
+                spin_density=np.asarray(jax.jit(meas_mps.spin_density_fns(ctx).batch)(ca, cb, data)))
+    for names in (("spin_density",), ("szsz", "spin_density"), ("spin_density", "szsz")):
+        fused = fused_measurement(ctx, names, data)
+        assert fused is not None
+        got = [np.asarray(x) for x in jax.jit(fused)(ca, cb, data)]
+        np.testing.assert_allclose(got[0], energies, rtol=1e-12)
+        for name, value in zip(names, got[1:]):
+            np.testing.assert_allclose(value, want[name], rtol=1e-12, atol=1e-14 * np.abs(want[name]).max())
+    fused = fused_measurement(ctx, ("szsz", "spin_density"), data, overlaps=True)
+    got = jax.jit(fused)(ca, cb, data)
+    np.testing.assert_allclose(np.asarray(got[1]), np.asarray(jax.jit(ctx.kernels.overlaps)(ca, cb, data)),
+                               rtol=1e-11)
+    assert fused_measurement(ctx, ("one_body",), data) is None  # not on a dense plan
+
+
 def _require_cublas_on_gpu():
     """TROT_TRIAL_GEMM=cublas runs its products through the custom call on a GPU (which needs the built library) and
     through XLA's GEMMs elsewhere."""

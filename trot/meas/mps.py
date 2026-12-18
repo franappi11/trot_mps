@@ -26,6 +26,10 @@ trial with (N_up, N_dn) bond labels or with particle-number labels (a spin-rotat
 the trial blocks of the overlap layout, so it needs no extra context, and follows the energy kernel ("blocked" or
 "dense"). The MPS block measures it for the whole walker batch at once (BATCHED_OBSERVABLES).
 
+The observable "spin_density" is the mixed <n_i,up>, <n_i,dn> as a (2, L) array, on sector plans (the overlap
+layout's blocks, engine.site_weights_contract) and on dense plans (trot.gmps.dense_engine.site_weights_gemm, fused with
+the MPO energy and szsz by fused_measurement).
+
 The observable "entanglement" (EntanglementSpec: cuts) is the mixed reduced density matrix of the sites left of each
 cut, Tr_B |W><T| / <T|W>, in the trial's bond basis (trot.gmps.engine.cut_environments): the product of the overlap's
 left and right environments at the cut, block diagonal in the (N_up, N_dn) of the left block. trot.gmps.entanglement
@@ -710,11 +714,35 @@ def _real_part(batch):
 
 
 def spin_density_fns(meas_ctx: MpsMeasCtx) -> SzszFns:
-    """(Re of) the mixed <n_i,up>, <n_i,dn>: (2, L) per walker, from the trial blocks of the overlap layout
-    (engine.site_weights_contract): one more conversion and one left and right sweep per walker. Sector plans only."""
+    """(Re of) the mixed <n_i,up>, <n_i,dn>: (2, L) per walker, from the trial blocks of the overlap layout: one more
+    conversion and one left and right sweep per walker, on a sector plan's blocks (engine.site_weights_contract) or on
+    a dense plan's legs (trot.gmps.dense_engine.site_weights_gemm, cached on the plan)."""
     plan, kernels = meas_ctx.plan, meas_ctx.kernels
     if plan.dense is not None:
-        raise ValueError("spin_density needs a sector plan (measure_channel_chi with dense walkers)")
+        from trot.gmps import dense_engine
+
+        key = ("spin_density", meas_ctx.trial_charges, "dense")
+        fns = plan.caches.get(key)
+        if fns is None:
+            convert, layout = dense_engine.dense_converter(plan, labelled=True), kernels.overlap_plan.layout
+
+            def value(qa, qb, data):
+                alpha, beta, signs, _, labels = convert(qa, qb)
+                return jnp.real(dense_engine.site_weights_gemm(alpha, beta, signs, data.trial, layout,
+                                                               labels=labels))
+
+            def batch(ca, cb, data):
+                qa, _ = kernels.batch_qr(ca)
+                qb, _ = kernels.batch_qr(cb)
+                return jax.vmap(lambda a, b: value(a, b, data))(qa, qb)
+
+            def one(ca, cb, data):
+                qa, _ = qr_with_det(ca)
+                qb, _ = qr_with_det(cb)
+                return value(qa, qb, data)
+
+            fns = plan.caches[key] = SzszFns(batch, one)
+        return fns
     weights = np.stack([engine.N_UP_LOCAL, engine.N_DN_LOCAL])
 
     def value(qa, qb, data):
@@ -897,6 +925,7 @@ class FusedMeasurement:
 
 
 SECTOR_FUSED = (o_szsz, o_spin_density, o_one_body, o_spsm, o_entanglement)  # what sector_fused_measurement measures
+DENSE_FUSED = (o_szsz, o_spin_density)  # what fused_measurement measures on a dense plan with the MPO energy
 FUSE_SECTOR = os.environ.get("TROT_FUSE_SECTOR", "1") == "1"  # 0: every observable converts the walkers again
 
 
@@ -996,7 +1025,8 @@ def fused_measurement(meas_ctx: MpsMeasCtx, observable_names, data, overlaps=Fal
     - sector plans (sector_fused_measurement): the "blocked" or "two_point" energy with any of SECTOR_FUSED, on the
       overlap layout, uniform or size-bucketed (TROT_FUSE_SECTOR=0 turns it off);
     - a dense walker plan whose energy runs through the MPO's gathers (DeviceData.htrial of MpoGather or
-      WalkerMpoGather) and observables {szsz} measured with szsz_gemm (TROT_SZSZ_KERNEL=gemm).
+      WalkerMpoGather) and observables among {szsz, spin_density}, szsz measured with szsz_gemm
+      (TROT_SZSZ_KERNEL=gemm) and spin_density with site_weights_gemm.
     Without observables the energy alone keeps kernels.energies. The values are those of kernels.energies and
     BATCHED_OBSERVABLES, which convert the walkers again for every quantity. Dense plans: an optimization barrier starts
     szsz once the chunk's energies are done, and szsz runs one walker at a time (lax.map): its environments stored per
@@ -1009,7 +1039,7 @@ def fused_measurement(meas_ctx: MpsMeasCtx, observable_names, data, overlaps=Fal
                 and not getattr(meas_ctx.kernels.overlap_plan, "dedup", False)):
             return sector_fused_measurement(meas_ctx, names, overlaps)
         return None
-    if meas_ctx.kernel != "mpo" or names != (o_szsz,):
+    if meas_ctx.kernel != "mpo" or not names or not set(names) <= set(DENSE_FUSED):
         return None
     from trot.gmps import dense_engine
 
@@ -1035,9 +1065,17 @@ def fused_measurement(meas_ctx: MpsMeasCtx, observable_names, data, overlaps=Fal
         energies, overlap = jax.vmap(lambda a, b, s, n: energy(a, b, s, n, data))(alpha, beta, signs, labels)
         values = (energies, prefactor[0] * overlap) if overlaps else (energies,)
         values, alpha, beta, signs, labels = jax.lax.optimization_barrier((values, alpha, beta, signs, labels))
-        szsz = jax.lax.map(lambda w: dense_engine.szsz_gemm(*w[:3], data.trial, layout, labels=w[3]),
-                           (alpha, beta, signs, labels))
-        return (*values, szsz)
+        measured = []
+        for name in names:  # one walker at a time (lax.map), each observable after the one before
+            if name == o_szsz:
+                kernel = lambda w: dense_engine.szsz_gemm(*w[:3], data.trial, layout, labels=w[3])
+            else:  # o_spin_density
+                kernel = lambda w: jnp.real(dense_engine.site_weights_gemm(*w[:3], data.trial, layout, labels=w[3]))
+            if measured:
+                measured, alpha, beta, signs, labels = jax.lax.optimization_barrier(
+                    (measured, alpha, beta, signs, labels))
+            measured.append(jax.lax.map(kernel, (alpha, beta, signs, labels)))
+        return (*values, *measured)
 
     precision, check = measure_precision()
     if precision == "f64" and not check:
@@ -1051,14 +1089,17 @@ def fused_measurement(meas_ctx: MpsMeasCtx, observable_names, data, overlaps=Fal
             out = measure(*_to_float32((alpha, beta, signs)), labels, *prefactor, prepared[1])
         return tuple(x.astype(jnp.float64) for x in out)
 
+    # the observable the precision check reports next to the energies: szsz if measured, else the last one
+    reported = names.index(o_szsz) - len(names) if o_szsz in names else -1
+
     def measure_modes(*args):  # args: the converted walkers (convert's output), then prepare's output
         *converted, prepared = args
-        out = in_mode(precision, converted, prepared)  # (energies, [overlaps,] szsz)
+        out = in_mode(precision, converted, prepared)  # (energies, [overlaps,] *observables)
         last = ()
         for mode in check:  # each mode after the one before (the barrier holds its values), on the same walkers
             out, converted, _ = jax.lax.optimization_barrier((out, converted, last))
             last = in_mode(mode, converted, prepared)
-            jax.debug.callback(partial(_precision_report, mode), out[0], out[-1], last[0], last[-1])
+            jax.debug.callback(partial(_precision_report, mode), out[0], out[reported], last[0], last[reported])
         return out
 
     def prepare(data):  # (data, its trial blocks and MPO gathers in float32): once per measurement, not per chunk
@@ -1161,9 +1202,8 @@ def make_mps_meas_ops_hubbard(plan: MpsWalkerPlan, *, energy_kernel: str = "bloc
     """
     if energy_kernel not in ENERGY_KERNELS:
         raise ValueError(f"energy_kernel must be one of {ENERGY_KERNELS}, got {energy_kernel!r}")
-    observables = {o_szsz: mps_szsz_fn(plan)}
-    if plan.dense is None and (measure_plan is None or measure_plan.dense is None):
-        observables[o_spin_density] = _observable_fn(plan, o_spin_density, spin_density_fns)
+    observables = {o_szsz: mps_szsz_fn(plan),
+                   o_spin_density: _observable_fn(plan, o_spin_density, spin_density_fns)}  # sector or dense plans
     if pairing is not None:
         observables[o_pairing] = mps_pairing_fn(plan)
     if two_point is not None:

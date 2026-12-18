@@ -13,6 +13,12 @@ ex_6x6_doped.py runs it. On top of that:
 * szsz: <out>/szsz_blocks.npz after every --szsz-every-th block (default every block) and after the last one, with
   every block's szsz so far and the sampling blocks' mean and error (save_szsz_blocks), so a run killed before its end
   keeps them (job 7343266, cancelled after 90 of its 100 blocks, lost all of its szsz: result.npz is written at the end).
+* densities (since 2026-12-10, on by default; --no-density: off): the mixed <n_i,up>, <n_i,dn> (trot.meas.mps's
+  spin_density, (2, L), site y * side + x) measured with the energy (on the dense legs with --mpo:
+  dense_engine.site_weights_gemm, two sweeps per walker), saved as szsz is: <out>/spin_density_blocks.npz on the same
+  cadence (--szsz-every) and spin_density, spin_density_err, spin_density_blocks in result.npz. Charge density
+  n_i = up + dn, spin density <S^z_i> = (up - dn) / 2 (mixed estimates with the rotated trial: <S^z_i> is ~0 by the
+  trial's symmetry, the charge density is the one to compare).
 * flags for the controls, production values by default: --chi-w, --orbital-plan, --plan-reference, --weight-floor,
   --rotation (0: the unrotated trial) and --trial-file (any trial in the prepare_trial_6x6.py format, e.g. the UHF
   determinant of prepare_uhf_sd_trial_6x6.py); --measure-chi converts the walkers at another bond for the energy and
@@ -218,23 +224,23 @@ def walker_start(args, n_sites, nelec, n_walkers):
     return {}, record
 
 
-def save_szsz_blocks(path, szsz, energies, weights, n_eql):
-    """The run's szsz so far (--szsz-every) to `path`, written as <stem>.tmp.npz and renamed, so a job killed while
-    writing keeps the previous file. Keys as result.npz's:
-      szsz_blocks      (b, L, L) the szsz of every block so far, equilibration included: each the weighted mean over
-                       the block's walkers (run_qmc's block_observables);
+def save_szsz_blocks(path, szsz, energies, weights, n_eql, name="szsz"):
+    """The run's szsz (or another observable, `name`: spin_density) so far (--szsz-every) to `path`, written as
+    <stem>.tmp.npz and renamed, so a job killed while writing keeps the previous file. Keys as result.npz's:
+      <name>_blocks    (b, ...) the observable of every block so far, equilibration included: each the weighted mean
+                       over the block's walkers (run_qmc's block_observables); szsz (b, L, L), spin_density (b, 2, L);
       block_energies, block_weights (b,), sampling (b,) True for the sampling blocks (after the first n_eql), n_eql;
-      szsz, szsz_err   (L, L), from two sampling blocks on: their weighted mean, and its jackknife error with every
+      <name>, <name>_err  from two sampling blocks on: their weighted mean, and its jackknife error with every
                        block taken as independent. result.npz first drops the outlier blocks and rebins at the energy's
                        blocking length B*, so its error is the one to quote."""
     szsz, weights = np.asarray(szsz), np.asarray(weights, float)
     sampling = np.arange(1, len(szsz) + 1) > n_eql
-    values = dict(szsz_blocks=szsz, block_energies=np.asarray(energies, float), block_weights=weights,
-                  sampling=sampling, n_eql=n_eql)
+    values = {f"{name}_blocks": szsz, "block_energies": np.asarray(energies, float), "block_weights": weights,
+              "sampling": sampling, "n_eql": n_eql}
     s, w = szsz[sampling], weights[sampling]
     if len(s) >= 2 and w.sum() > 0:
-        values["szsz"] = np.tensordot(w, s, 1) / w.sum()
-        values["szsz_err"] = jackknife_ratios(w.reshape((-1,) + (1,) * (s.ndim - 1)) * s, w)[1]
+        values[name] = np.tensordot(w, s, 1) / w.sum()
+        values[f"{name}_err"] = jackknife_ratios(w.reshape((-1,) + (1,) * (s.ndim - 1)) * s, w)[1]
     tmp = path.with_name(f"{path.stem}.tmp.npz")
     np.savez(tmp, **values)
     os.replace(tmp, path)
@@ -269,7 +275,8 @@ def memory_record(path, run, trial, args, params, snapshots, compiled=None):
                   trial_bonds=bonds, trial_bond_sum=int(sum(bonds)), trial_dense_bytes=tensor_bytes,
                   chi_w=args.chi_w, measure_chi=args.measure_chi, n_walkers=params.n_walkers, n_chunks=params.n_chunks,
                   measure_chunk=engine.MEASURE_CHUNK, measure_convert_chunk=engine.MEASURE_CONVERT_CHUNK,
-                  szsz=not args.no_szsz, szsz_group=dense_engine.SZSZ_GROUP, dense_labels=dense_engine.DENSE_LABELS,
+                  szsz=not args.no_szsz, density=not args.no_density, szsz_group=dense_engine.SZSZ_GROUP,
+                  dense_labels=dense_engine.DENSE_LABELS,
                   convert_once=engine.CONVERT_ONCE, trial_gemm=dense_engine.TRIAL_GEMM,
                   prop_gemm=dense_engine.PROP_GEMM, cublas_grouped=dense_engine.grouped_gemm.CUBLAS_GROUPED,
                   field_compact=dense_engine.FIELD_COMPACT, szsz_fill=dense_engine.SZSZ_FILL,
@@ -325,11 +332,16 @@ def main(argv=None):
                         help="measure the energy only: no szsz kernel is compiled or run (with the sector measurement "
                              "plan at chi_T 512 and bond 64 its environment stack needs ~24 GB per walker); the walkers "
                              "saved every --save-every blocks allow measuring it afterwards")
+    parser.add_argument("--no-density", action="store_true",
+                        help="no densities: without it the mixed <n_i,up>, <n_i,dn> (spin_density, (2, L)) are measured "
+                             "with the energy (two sweeps per walker, little next to szsz) and saved as szsz is "
+                             "(spin_density_blocks.npz, result.npz)")
     parser.add_argument("--per-walker", action="store_true",
                         help="after every block (equilibration included) save every walker's own measurements before the "
                              "comb to <out>/measurements_block<b>.npz: local_energy (as measured, before the outlier "
                              "rule), e_ref, weights (as the averages use them), comb_index and, unless --no-szsz, the "
-                             "(n_walkers, L, L) szsz (trot.prop.mps_cpmc.make_block's record_samples)")
+                             "(n_walkers, L, L) szsz, unless --no-density the (n_walkers, 2, L) spin_density "
+                             "(trot.prop.mps_cpmc.make_block's record_samples)")
     parser.add_argument("--dense", action="store_true",
                         help="dense walker legs (trot.gmps.dense_engine): bond --chi-w, each walker keeping its own "
                              "states, no frozen sector counts; needs --measure-chi (the sector plan that measures)")
@@ -373,7 +385,8 @@ def main(argv=None):
                              "last one (default SAVE_EVERY, else 0: no walkers saved)")
     parser.add_argument("--szsz-every", type=int, default=1,
                         help="write <out>/szsz_blocks.npz (every block's szsz so far, with the sampling blocks' mean and "
-                             "error: save_szsz_blocks) after every N-th block and after the last one (default 1; 0: none, "
+                             "error: save_szsz_blocks) and spin_density_blocks.npz (the densities, the same keys) after "
+                             "every N-th block and after the last one (default 1; 0: none, "
                              "only result.npz at the end); with --n-chunks (no search: the search's settling blocks "
                              "would shift the sampling blocks)")
     parser.add_argument("--n-chunks", type=int, default=None,
@@ -476,7 +489,8 @@ def main(argv=None):
     else:
         walkers = WALKERS if args.side == SIDE else WALKERS.with_name(f"sq{args.side}x{args.side}_doped")
     out = args.out or walkers / tag
-    existing = [p.name for pattern in ("walkers_block*.npz", "szsz_blocks.npz", "measurements_block*.npz", "result.npz")
+    existing = [p.name for pattern in ("walkers_block*.npz", "szsz_blocks.npz", "spin_density_blocks.npz",
+                                       "measurements_block*.npz", "result.npz")
                 for p in out.glob(pattern)]
     if existing:
         raise SystemExit(f"{out} already holds another run's output ({existing[0]}); pass another --out")
@@ -535,7 +549,8 @@ def main(argv=None):
         block_profile.check(args.profile_block, params.n_eql_blocks + params.n_blocks)
     n_measure = engine.measure_chunks(params.n_walkers, params.n_chunks)
     print(f"steps in {params.n_chunks} chunk(s){' (automatic search)' if params.auto_n_chunks else ', no search'}; "
-          f"energy{'' if args.no_szsz else ' and szsz'} in {n_measure} chunks of {params.n_walkers // n_measure} walkers",
+          f"energy{'' if args.no_szsz else ', szsz'}{'' if args.no_density else ', densities'} in {n_measure} chunks of "
+          f"{params.n_walkers // n_measure} walkers",
           flush=True)
     kernel_flags = dict(right_envs=dense_engine.RIGHT_ENVS, mpo_kernel=dense_engine.MPO_KERNEL,
                         measure_convert_chunk=engine.MEASURE_CONVERT_CHUNK, measure_barrier=engine.MEASURE_BARRIER,
@@ -559,7 +574,8 @@ def main(argv=None):
                     boundary=args.boundary, htrial_cutoff=CUTOFF, rotation_degrees=args.rotation,
                     measure_chunk=engine.MEASURE_CHUNK, kernels=kernel_flags,
                     rotated_trial="as_is", natural_rdm1="before", save_every=args.save_every,
-                    szsz_every=args.szsz_every, tag=tag, start=start,
+                    szsz_every=args.szsz_every, szsz=not args.no_szsz, density=not args.no_density, tag=tag,
+                    start=start,
                     retrain=dict(every=args.retrain_every, at=args.retrain_at, gain=args.retrain_gain,
                                  rule=args.retrain_rule, walkers=args.retrain_walkers),
                     params=dataclasses.asdict(params), job=os.environ.get("SLURM_JOB_ID"),
@@ -597,7 +613,8 @@ def main(argv=None):
             print(f"walkers of block {b} saved to {path}", flush=True)
         return np.int32(0)
 
-    observables = () if args.no_szsz else ("szsz",)  # szsz is the memory and time hog of the large measurements
+    # szsz is the memory and time hog of the large measurements; spin_density costs two sweeps per walker
+    observables = (() if args.no_szsz else ("szsz",)) + (() if args.no_density else ("spin_density",))
     measured = [0]
 
     def record_samples(local_energy, e_ref, weights, comb_index, *observed):
@@ -610,23 +627,25 @@ def main(argv=None):
                  sampling=bool(b > params.n_eql_blocks), **values)
         return np.int32(0)
 
-    saved = dict(szsz=[], energy=[], weight=[])
+    saved = dict(energy=[], weight=[], **{name: [] for name in observables})
 
-    def record_observables(energy, weight, szsz):
-        """Called after every block with its energy, weight and szsz (the values run_qmc collects): szsz_blocks.npz
-        after every --szsz-every-th block and after the last one. A failed save is reported, not raised: the run goes
-        on, and result.npz still gets every block at the end."""
-        for key, x in zip(saved, (szsz, energy, weight)):
+    def record_observables(energy, weight, *values):
+        """Called after every block with its energy, weight and observables (szsz, spin_density: the values run_qmc
+        collects): <name>_blocks.npz after every --szsz-every-th block and after the last one. A failed save is
+        reported, not raised: the run goes on, and result.npz still gets every block at the end."""
+        for key, x in zip(("energy", "weight") + observables, (energy, weight) + values):
             saved[key].append(np.asarray(x))
-        b = len(saved["szsz"])
+        b = len(saved["energy"])
         if b % args.szsz_every == 0 or b == total:
-            path = out / "szsz_blocks.npz"
-            try:
-                save_szsz_blocks(path, np.stack(saved["szsz"]), saved["energy"], saved["weight"], params.n_eql_blocks)
-                if b == args.szsz_every or b % 20 == 0 or b == total:  # a line now and then, not every block
-                    print(f"szsz of blocks 1-{b} saved to {path}", flush=True)
-            except Exception as error:
-                print(f"saving the szsz of block {b} failed ({type(error).__name__}: {error})", flush=True)
+            for name in observables:
+                path = out / f"{name}_blocks.npz"
+                try:
+                    save_szsz_blocks(path, np.stack(saved[name]), saved["energy"], saved["weight"],
+                                     params.n_eql_blocks, name=name)
+                    if b == args.szsz_every or b % 20 == 0 or b == total:  # a line now and then, not every block
+                        print(f"{name} of blocks 1-{b} saved to {path}", flush=True)
+                except Exception as error:
+                    print(f"saving the {name} of block {b} failed ({type(error).__name__}: {error})", flush=True)
         return np.int32(0)
 
     block_fn = driver.make_mps_block(record=record, record_samples=record_samples if args.per_walker else None,
@@ -658,9 +677,11 @@ def main(argv=None):
         taken = sum(entry["retrained"] for entry in hook.log)
         print(f"{len(hook.log)} retrain checks, {taken} new walker plans; log in {out / 'retrain_log.json'}",
               flush=True)
-    szsz = {} if args.no_szsz else dict(
-        szsz=np.asarray(result.observable_means["szsz"]), szsz_err=np.asarray(result.observable_stderrs["szsz"]),
-        szsz_blocks=np.asarray(result.block_observables["szsz"]))
+    szsz = {}  # result.npz's <name>, <name>_err, <name>_blocks of every observable (szsz, spin_density)
+    for name in observables:
+        szsz.update({name: np.asarray(result.observable_means[name]),
+                     f"{name}_err": np.asarray(result.observable_stderrs[name]),
+                     f"{name}_blocks": np.asarray(result.block_observables[name])})
     # the reweighted estimator (trot.prop.mps_cpmc, TROT_MEASURE_REWEIGHT): per sampling block and its analysis
     reweighted = trot_driver.reweighted_energy_analysis(result.block_diagnostics, error_method=result.error_method)
     rw = {}

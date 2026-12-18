@@ -1025,6 +1025,56 @@ def szsz_gemm(alpha, beta, signs, trial, layout=None, group=None, labels=None):
     return (upper + upper.T + jnp.diag(jnp.stack(diagonal))) / overlap
 
 
+# ============================================================================
+# Site-diagonal one-body observables (the densities) with szsz_gemm's transfers
+# ============================================================================
+
+DENSITY_WEIGHTS = np.stack([engine.N_UP_LOCAL, engine.N_DN_LOCAL])  # on p: n_up, n_dn (trot.meas.mps's spin_density)
+
+
+def site_weights_gemm(alpha, beta, signs, trial, layout=None, weights=None, labels=None):
+    """<trial|w_i|walker> / <trial|walker> for site-diagonal weights w (W, 4) on p = n_alpha + 2 n_beta, as a (W, L)
+    array: by default DENSITY_WEIGHTS, the mixed <n_i,up>, <n_i,dn> of the spin_density observable (on dense walker
+    legs; the sector engine's is engine.site_weights_contract). Two sweeps with szsz_gemm's transfers: a right sweep
+    with the weights (1, w) at every site keeps, at every bond k, the right environment with w on site k (one transfer
+    with 1 + W weights per site, the plain one carried on), and a plain left sweep closes each with the left environment
+    at bond k. beta, signs and labels as szsz_gemm takes them (dense_converter(plan, labelled=True)); TROT_TRIAL_GEMM
+    and TROT_SZSZ_FILL act as in szsz_gemm. The gauges of the walker cancel in the ratio."""
+    dtype = alpha[0].dtype
+    weights = jnp.asarray(DENSITY_WEIGHTS if weights is None else weights, dtype)
+    plain = jnp.ones((1, 4), dtype)
+    with_plain = jnp.concatenate([plain, weights], axis=0)  # (1 + W, 4): member 0 the plain environment
+    n = len(alpha)
+    sites = _sites(layout, n)
+    forward, backward = _grouped_specs(layout, labels, "forward"), _grouped_specs(layout, labels, "backward")
+    labels, bound = keyed_labels(labels, layout), label_bound(layout, n)
+    nofill = not SZSZ_FILL and forward is not None and backward is not None and TRIAL_GEMM in BLOCKED
+
+    def rows(transfer, k):  # as szsz_gemm's: left rows (a, b, member), right rows (b', a', member)
+        if transfer is _left_transfer:
+            return None if forward is None else _site_rows(labels[0][k], labels[1][k], forward[k], None, bound,
+                                                           (labels[0][k + 1], labels[1][k + 1]), fill=not nofill)
+        return None if backward is None else _site_rows(labels[1][k + 1], labels[0][k + 1], backward[k], None, bound,
+                                                        (labels[1][k], labels[0][k]), fill=not nofill)
+
+    def whole(x, bond, transposed=False):  # an environment read whole: its rows' sectors (nofill only)
+        return _sector_mask(x, labels, layout, bond, transposed) if nofill else x
+
+    R, Rw = jnp.ones((1, 1, 1, 1), dtype), [None] * n
+    for k in range(n - 1, -1, -1):
+        out = _right_transfer(R, trial[k], alpha[k], beta[k], signs[k], with_plain, sites[k],
+                              rows(_right_transfer, k))  # (b, a, 1 + W, t)
+        R, Rw[k] = out[:, :, 0:1], out[:, :, 1:]
+    overlap = R[0, 0, 0, 0]
+    left, values = jnp.ones((1, 1, 1, 1), dtype), []
+    for k in range(n):
+        values.append(jnp.einsum("abt,bamt->m", whole(left[:, :, 0], k), whole(Rw[k], k, True)))
+        if k < n - 1:
+            left = _left_transfer(left, trial[k], alpha[k], beta[k], signs[k], plain, sites[k],
+                                  rows(_left_transfer, k))  # (a, b, 1, t)
+    return jnp.stack(values, axis=1) / overlap
+
+
 # "walker" (_backward_summed) or "trial" (_backward, then the sum). Walker-first by default since 2026-10-29: 4 half
 # steps of 200 walkers on the 8x8 at chi_T 2048 9.73 -> 8.24 s (jobs 7364937-38), the compile 636 -> 1137 s.
 RIGHT_ENVS = os.environ.get("TROT_RIGHT_ENVS", "walker")
